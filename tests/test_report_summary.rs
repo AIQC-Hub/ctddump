@@ -667,3 +667,65 @@ fn pressure_order_section_without_problems_has_no_platform_table() {
     assert!(md.contains("| Profiles with decreasing pressure | 0 | 0.0% |"), "{md}");
     assert!(!md.contains("**Platforms**"), "{md}");
 }
+
+fn write_upcast(rep: &Path, stem: &str, mode: &str, platforms: &[(&str, u64, u64, u64, u64)]) {
+    let dir = rep.join("convert/upcast");
+    fs::create_dir_all(&dir).unwrap();
+    let sum = |f: fn(&(&str, u64, u64, u64, u64)) -> u64| platforms.iter().map(f).sum::<u64>();
+    fs::write(
+        dir.join(format!("{stem}.summary.tsv")),
+        format!(
+            "upcast\tmin_upcast_levels\tmin_upcast_rise\tn_one_record\tn_split_records\tn_up_only\t\
+             n_records_dropped\tn_levels_dropped\tn_platforms\tn_files\n\
+             {mode}\t5\t0.5\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            sum(|p| p.1),
+            sum(|p| p.2),
+            sum(|p| p.3),
+            sum(|p| p.2),
+            sum(|p| p.4),
+            platforms.len(),
+            platforms.len()
+        ),
+    )
+    .unwrap();
+    let mut s = String::from(
+        "platform_code\tn_files\tn_one_record\tn_split_records\tn_up_only\tn_records_dropped\tn_levels_dropped\tfirst_date\tlast_date\n",
+    );
+    for (code, one, split, up, lev) in platforms {
+        s.push_str(&format!("{code}\t1\t{one}\t{split}\t{up}\t{split}\t{lev}\t2015-10-30\t2016-01-01\n"));
+    }
+    fs::write(dir.join(format!("{stem}.platforms.tsv")), s).unwrap();
+}
+
+#[test]
+fn full_casts_section_follows_pressure_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rep, out) = full_tree(dir.path(), "nrt_mo_gl");
+    write_checkpres(&rep, "nrt_mo_gl", 0, &[]);
+    write_upcast(&rep, "nrt_mo_gl", "drop", &[("FGTO", 2, 1947, 3, 1_500_000), ("FKJB", 1, 443, 0, 300_000)]);
+    let md = run_summary(&rep, &out, "nrt_mo_gl", "md", &dir.path().join("s.md"));
+
+    let pres = md.find("## Pressure order").unwrap();
+    let full = md.find("## Full casts").expect("section missing");
+    let clean = md.find("## Cleaning").unwrap();
+    assert!(pres < full && full < clean, "section out of place\n{md}");
+    assert!(md.contains("| Upcasts | dropped |"), "{md}");
+    assert!(md.contains("| Minimum levels per pass | 5 |"), "{md}");
+    assert!(md.contains("| Full casts in one record | 3 |"), "{md}");
+    assert!(md.contains("| Casts split over records | 2,390 |"), "{md}");
+    assert!(md.contains("| Upcast levels dropped | 1,800,000 |"), "{md}");
+    assert!(md.contains("| FGTO | 2 | 1,947 | 3 | 1,500,000 | 2015-10-30 | 2016-01-01 |"), "{md}");
+    assert!(md.find("| FGTO |").unwrap() < md.find("| FKJB |").unwrap(), "{md}");
+    assert!(md.contains("upcast/nrt_mo_gl.platforms.tsv"), "{md}");
+    assert!(!md.contains('\u{2014}'), "em dash in output");
+}
+
+#[test]
+fn full_casts_section_in_keep_mode_shows_only_the_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rep, out) = full_tree(dir.path(), "nrt_mo_gl");
+    write_upcast(&rep, "nrt_mo_gl", "keep", &[]);
+    let md = run_summary(&rep, &out, "nrt_mo_gl", "md", &dir.path().join("s.md"));
+    assert!(md.contains("| Upcasts | kept (sorted with the downcast) |"), "{md}");
+    assert!(!md.contains("Casts split over records"), "{md}");
+}

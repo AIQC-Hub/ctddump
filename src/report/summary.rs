@@ -17,7 +17,10 @@
 //! tabulates how many profiles the duplicate groups hold.
 //!
 //! The Pressure-order section reads the `checkpres` summary and platforms TSVs
-//! (the source order of the per-file data, before the merge sorted it).
+//! (the source order of the per-file data, before the merge sorted it). The
+//! Full-casts section reads the upcast summary and platforms TSVs that
+//! `concat convert --upcast-report` writes (the down-and-up casts whose upcast
+//! the merge dropped).
 //!
 //! The page title and any notes are supplied by the caller (the pipeline scripts
 //! pass a human-readable title and region- or product-specific notes); the section
@@ -79,6 +82,9 @@ struct StemPaths {
     convert: PathBuf,     // report/convert/<stem>.parquet.tsv
     checkpres: PathBuf,   // report/convert/checkpres/<stem>.summary.tsv
     checkpres_platforms: PathBuf, // report/convert/checkpres/<stem>.platforms.tsv
+    upcast: PathBuf,      // report/convert/upcast/<stem>.summary.tsv
+    upcast_platforms: PathBuf, // report/convert/upcast/<stem>.platforms.tsv
+    upcast_profiles: PathBuf, // report/convert/upcast/<stem>.profiles.tsv
     dropqc: PathBuf,      // report/clean/dropqc/<stem>.parquet.tsv
     dropna: PathBuf,      // report/clean/dropna/<stem>.parquet.tsv
     filter: PathBuf,      // report/clean/filter/<stem>.parquet.tsv
@@ -96,6 +102,9 @@ impl StemPaths {
             convert: pq("convert"),
             checkpres: report_dir.join("convert/checkpres").join(format!("{stem}.summary.tsv")),
             checkpres_platforms: report_dir.join("convert/checkpres").join(format!("{stem}.platforms.tsv")),
+            upcast: report_dir.join("convert/upcast").join(format!("{stem}.summary.tsv")),
+            upcast_platforms: report_dir.join("convert/upcast").join(format!("{stem}.platforms.tsv")),
+            upcast_profiles: report_dir.join("convert/upcast").join(format!("{stem}.profiles.tsv")),
             dropqc: pq("clean/dropqc"),
             dropna: pq("clean/dropna"),
             filter: pq("clean/filter"),
@@ -112,13 +121,13 @@ impl StemPaths {
 /// A parsed tab-separated file: a header plus string rows. The report TSVs are
 /// small (one row per platform / per source file), so a plain std parse is enough
 /// and avoids depending on a Polars CSV reader feature.
-struct Tsv {
-    header: Vec<String>,
-    rows: Vec<Vec<String>>,
+pub(super) struct Tsv {
+    pub(super) header: Vec<String>,
+    pub(super) rows: Vec<Vec<String>>,
 }
 
 impl Tsv {
-    fn read(path: &Path) -> Result<Tsv, Box<dyn Error>> {
+    pub(super) fn read(path: &Path) -> Result<Tsv, Box<dyn Error>> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
         let mut lines = content.lines();
@@ -133,14 +142,14 @@ impl Tsv {
         Ok(Tsv { header, rows })
     }
 
-    fn col(&self, name: &str) -> Option<usize> {
+    pub(super) fn col(&self, name: &str) -> Option<usize> {
         self.header.iter().position(|h| h == name)
     }
 
     /// Sum an integer-valued column across all rows (missing column → 0). Values
     /// are parsed leniently (a float is truncated) so a count column written by the
     /// report writer parses regardless of its exact formatting.
-    fn sum_u64(&self, name: &str) -> u64 {
+    pub(super) fn sum_u64(&self, name: &str) -> u64 {
         let Some(i) = self.col(name) else { return 0 };
         self.rows.iter().map(|r| parse_u64(r.get(i))).sum()
     }
@@ -168,7 +177,7 @@ impl Tsv {
     }
 }
 
-fn parse_u64(cell: Option<&String>) -> u64 {
+pub(super) fn parse_u64(cell: Option<&String>) -> u64 {
     let Some(s) = cell else { return 0 };
     let s = s.trim();
     s.parse::<u64>()
@@ -229,22 +238,22 @@ impl BBox {
     }
 }
 
-struct Table {
-    title: Option<String>,
+pub(super) struct Table {
+    pub(super) title: Option<String>,
     /// Optional prose under the table's title; empty for the unlabelled tables
     /// whose section description already explains them.
-    desc: String,
-    headers: Vec<String>,
-    rows: Vec<Vec<String>>,
+    pub(super) desc: String,
+    pub(super) headers: Vec<String>,
+    pub(super) rows: Vec<Vec<String>>,
 }
 
-struct Section {
-    level: u8, // 1 = `#`, 2 = `##`
-    title: String,
+pub(super) struct Section {
+    pub(super) level: u8, // 1 = `#`, 2 = `##`
+    pub(super) title: String,
     /// One or two generic sentences explaining what the stage did.
-    desc: String,
-    files: Vec<String>,
-    tables: Vec<Table>,
+    pub(super) desc: String,
+    pub(super) files: Vec<String>,
+    pub(super) tables: Vec<Table>,
 }
 
 // ── Section prose ─────────────────────────────────────────────────────────────
@@ -259,7 +268,8 @@ const DESC_FILES: &str = "Coverage of the core measurement variables and the two
 const DESC_CONVERT: &str = "Counts after converting the source NetCDF files to Parquet and merging \
     them into one file. The merge sorts each profile's observations by increasing pressure and drops \
     observations without a pressure value (a profile with no pressure at all is dropped with them); \
-    no other profile is dropped yet. These are the \"original\" numbers every later stage is compared \
+    for a full down-and-up cast it keeps the downcast and drops the upcast first (see Full casts). \
+    No other profile is dropped yet. These are the \"original\" numbers every later stage is compared \
     against.";
 
 const DESC_PRES_ORDER: &str = "Checks, before the merge, that pressure increases along each profile \
@@ -275,6 +285,28 @@ const DESC_PRES_ORDER_PLATFORMS: &str = "The platforms with the most such profil
 
 /// The Pressure order section lists at most this many platforms.
 const PRES_ORDER_TOP: usize = 10;
+
+const DESC_UPCAST: &str = "Full CTD casts, a downcast to depth followed by an upcast back to the \
+    surface, found by the merge before it sorts by pressure. Sorting both passes together would \
+    interleave them, so the merge keeps the downcast and drops the upcast, every variable with its \
+    flags. A cast is found in one record (the levels after the deepest one form the upcast) or split \
+    over records of the same file, platform, time and position (the upcast records are dropped \
+    whole). Records with an upcast only are kept and sorted, since they are the only copy. A pass \
+    counts when it has at least the minimum number of levels and spans at least the minimum share of \
+    the record's pressure range; everything else is sorted as before.";
+
+const DESC_UPCAST_CASES: &str = "The casts by how they were found. \"Records\" counts the source \
+    records of these casts, \"Kept\" and \"Dropped\" their levels. An upcast-only group drops nothing.";
+
+const DESC_UPCAST_LARGEST: &str = "The casts that lost the most levels, at most 10, for checking by \
+    hand: the source file, its records (dropped ones in the next column), the time, and the pressure \
+    range that was kept.";
+
+/// The Full casts section lists at most this many of the largest casts.
+const UPCAST_TOP: usize = 10;
+
+const DESC_UPCAST_PLATFORMS: &str = "The platforms with the most levels dropped, at most 10; the full \
+    list, and every cast with its records, time and position, are in the upcast reports.";
 
 const DESC_DATA_MODE: &str = "Observations per data mode for each parameter: real-time (R), \
     adjusted in real time (A), or delayed mode (D), as recorded in the source files. Percentages \
@@ -399,6 +431,11 @@ fn build_sections(p: &StemPaths, stem: &str) -> Result<Vec<Section>, Box<dyn Err
 
     // 2b. Pressure order of the per-file data the merge was built from.
     if let Some(s) = pres_order_section(p)? {
+        sections.push(s);
+    }
+
+    // 2c. Full casts whose upcast the merge dropped.
+    if let Some(s) = upcast_section(p)? {
         sections.push(s);
     }
 
@@ -668,6 +705,162 @@ fn pres_order_section(p: &StemPaths) -> Result<Option<Section>, Box<dyn Error>> 
     }
 
     Ok(Some(Section { level: 1, title: "Pressure order".into(), desc: DESC_PRES_ORDER.into(), files: file_list, tables }))
+}
+
+/// "Full casts" from the upcast summary (totals) and platforms TSVs written by
+/// `concat convert --upcast-report`. `None` when the summary is absent.
+fn upcast_section(p: &StemPaths) -> Result<Option<Section>, Box<dyn Error>> {
+    if !p.upcast.exists() {
+        return Ok(None);
+    }
+    let t = Tsv::read(&p.upcast)?;
+    let get = |name: &str| t.sum_u64(name);
+    let first = |name: &str| t.col(name).and_then(|i| t.rows.first().and_then(|r| r.get(i))).cloned().unwrap_or_default();
+    let mode = first("upcast");
+    let mut rows = vec![
+        vec!["Upcasts".into(), if mode == "keep" { "kept (sorted with the downcast)".into() } else { "dropped".into() }],
+        vec!["Minimum levels per pass".into(), first("min_upcast_levels")],
+        vec!["Minimum rise (share of the pressure range)".into(), first("min_upcast_rise")],
+        vec!["Full casts in one record".into(), fmt_int(get("n_one_record"))],
+        vec!["Casts split over records".into(), fmt_int(get("n_split_records"))],
+        vec!["Groups with upcast records only (kept)".into(), fmt_int(get("n_up_only"))],
+        vec!["Upcast records dropped".into(), fmt_int(get("n_records_dropped"))],
+        vec!["Upcast levels dropped".into(), fmt_int(get("n_levels_dropped"))],
+        vec!["Platforms with such casts".into(), fmt_int(get("n_platforms"))],
+        vec!["Files with such casts".into(), fmt_int(get("n_files"))],
+    ];
+    if mode == "keep" {
+        rows.truncate(1);
+    }
+    let mut tables = vec![Table {
+        title: None,
+        desc: String::new(),
+        headers: vec!["Metric".into(), "Value".into()],
+        rows,
+    }];
+    let mut file_list = vec![path_str(&p.upcast)];
+
+    if mode != "keep" && p.upcast_profiles.exists() {
+        let pt = Tsv::read(&p.upcast_profiles)?;
+        if !pt.rows.is_empty() {
+            tables.extend(upcast_case_tables(&pt));
+            file_list.push(path_str(&p.upcast_profiles));
+        }
+    }
+
+    if p.upcast_platforms.exists() {
+        let pt = Tsv::read(&p.upcast_platforms)?;
+        let cell = |r: &[String], name: &str| pt.col(name).and_then(|i| r.get(i)).cloned().unwrap_or_default();
+        let num = |r: &[String], name: &str| pt.col(name).map(|i| parse_u64(r.get(i))).unwrap_or(0);
+        let mut prow: Vec<&Vec<String>> = pt.rows.iter().collect();
+        prow.sort_by(|a, b| {
+            num(b, "n_levels_dropped")
+                .cmp(&num(a, "n_levels_dropped"))
+                .then_with(|| cell(a, "platform_code").cmp(&cell(b, "platform_code")))
+        });
+        let body: Vec<Vec<String>> = prow
+            .iter()
+            .take(PRES_ORDER_TOP)
+            .map(|r| {
+                vec![
+                    cell(r, "platform_code"),
+                    fmt_int(num(r, "n_one_record")),
+                    fmt_int(num(r, "n_split_records")),
+                    fmt_int(num(r, "n_up_only")),
+                    fmt_int(num(r, "n_levels_dropped")),
+                    cell(r, "first_date"),
+                    cell(r, "last_date"),
+                ]
+            })
+            .collect();
+        if !body.is_empty() {
+            tables.push(Table {
+                title: Some("Platforms".into()),
+                desc: DESC_UPCAST_PLATFORMS.into(),
+                headers: ["Platform", "In one record", "Split", "Upcast only", "Levels dropped", "First", "Last"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                rows: body,
+            });
+            file_list.push(path_str(&p.upcast_platforms));
+        }
+    }
+
+    Ok(Some(Section { level: 1, title: "Full casts".into(), desc: DESC_UPCAST.into(), files: file_list, tables }))
+}
+
+/// "By case" and "Largest casts" tables from the upcast profiles TSV.
+fn upcast_case_tables(pt: &Tsv) -> Vec<Table> {
+    let cell = |r: &[String], name: &str| pt.col(name).and_then(|i| r.get(i)).cloned().unwrap_or_default();
+    let num = |r: &[String], name: &str| pt.col(name).map(|i| parse_u64(r.get(i))).unwrap_or(0);
+    let n_records = |r: &[String], name: &str| cell(r, name).split(',').filter(|s| !s.is_empty()).count() as u64;
+
+    let mut by_case = Vec::new();
+    for (case, label) in [
+        ("one_record", "Full cast in one record"),
+        ("split_records", "Split over records"),
+        ("up_only", "Upcast records only"),
+    ] {
+        let rows: Vec<&Vec<String>> = pt.rows.iter().filter(|r| cell(r, "case") == case).collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let sum = |f: &dyn Fn(&[String]) -> u64| rows.iter().map(|r| f(r)).sum::<u64>();
+        by_case.push(vec![
+            label.to_string(),
+            fmt_int(rows.len() as u64),
+            fmt_int(sum(&|r| n_records(r, "profile_no"))),
+            fmt_int(sum(&|r| n_records(r, "profile_no_dropped"))),
+            fmt_int(sum(&|r| num(r, "n_kept"))),
+            fmt_int(sum(&|r| num(r, "n_dropped"))),
+        ]);
+    }
+    let mut tables = vec![Table {
+        title: Some("By case".into()),
+        desc: DESC_UPCAST_CASES.into(),
+        headers: ["Case", "Casts", "Records", "Records dropped", "Levels kept", "Levels dropped"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        rows: by_case,
+    }];
+
+    let mut largest: Vec<&Vec<String>> = pt.rows.iter().filter(|r| num(r, "n_dropped") > 0).collect();
+    largest.sort_by(|a, b| {
+        num(b, "n_dropped")
+            .cmp(&num(a, "n_dropped"))
+            .then_with(|| cell(a, "filename").cmp(&cell(b, "filename")))
+            .then_with(|| cell(a, "profile_timestamp").cmp(&cell(b, "profile_timestamp")))
+    });
+    let body: Vec<Vec<String>> = largest
+        .iter()
+        .take(UPCAST_TOP)
+        .map(|r| {
+            vec![
+                cell(r, "filename"),
+                cell(r, "profile_no").replace(',', ", "),
+                cell(r, "profile_no_dropped").replace(',', ", "),
+                cell(r, "profile_timestamp"),
+                cell(r, "case").replace('_', " "),
+                fmt_int(num(r, "n_kept")),
+                fmt_int(num(r, "n_dropped")),
+                format!("{} to {}", cell(r, "pres_min_kept"), cell(r, "pres_max_kept")),
+            ]
+        })
+        .collect();
+    if !body.is_empty() {
+        tables.push(Table {
+            title: Some("Largest casts".into()),
+            desc: DESC_UPCAST_LARGEST.into(),
+            headers: ["File", "Records", "Dropped", "Time", "Case", "Kept", "Dropped levels", "Pressure kept (dbar)"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            rows: body,
+        });
+    }
+    tables
 }
 
 fn parent_section(title: &str, desc: &str) -> Section {
@@ -1061,7 +1254,7 @@ fn fmt_deg(v: Option<f64>) -> String {
 }
 
 /// Integer with thousands separators, e.g. `12345` → `12,345`.
-fn fmt_int(n: u64) -> String {
+pub(super) fn fmt_int(n: u64) -> String {
     let digits = n.to_string();
     let bytes = digits.as_bytes();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -1074,13 +1267,13 @@ fn fmt_int(n: u64) -> String {
     out
 }
 
-fn path_str(p: &Path) -> String {
+pub(super) fn path_str(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
 // ── Renderers ─────────────────────────────────────────────────────────────────
 
-fn render_md(title: &str, notes: &[String], sections: &[Section]) -> String {
+pub(super) fn render_md(title: &str, notes: &[String], sections: &[Section]) -> String {
     let mut s = String::new();
     s.push_str(&format!("# {title}\n\n"));
     for n in notes {
@@ -1120,7 +1313,7 @@ fn render_md(title: &str, notes: &[String], sections: &[Section]) -> String {
     s
 }
 
-fn render_html(title: &str, notes: &[String], sections: &[Section]) -> String {
+pub(super) fn render_html(title: &str, notes: &[String], sections: &[Section]) -> String {
     let mut b = String::new();
     b.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     b.push_str(&format!("<title>{}</title>\n", esc(title)));

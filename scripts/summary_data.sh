@@ -165,6 +165,7 @@ has_any_report() {  # <stem>
     "$REPORT/header/$s.yaml.tsv" \
     "$REPORT/convert/$s.parquet.tsv" \
     "$REPORT/convert/checkpres/$s.summary.tsv" \
+    "$REPORT/convert/upcast/$s.summary.tsv" \
     "$REPORT/clean/dropqc/$s.parquet.tsv" \
     "$REPORT/clean/dropna/$s.parquet.tsv" \
     "$REPORT/clean/filter/$s.parquet.tsv" \
@@ -189,6 +190,24 @@ do_summary() {  # <stem>
   ctddump report summary "$s" --report-dir "$REPORT" --out-dir "$OUT" \
     --format "$FORMAT" --title "$(title_for "$s")" \
     ${nargs[@]+"${nargs[@]}"} -o "$DEST/$s.$EXT"
+}
+
+# ---- Cross-product page --------------------------------------------------
+# One page on the full down-and-up casts of every selected product that has
+# upcast reports ($REPORT/convert/upcast/), with the settings sweep and the casts
+# to check (check.tsv) when present. Skipped when no product has them.
+do_upcast_page() {  # <region...>
+  local -a args=()
+  local r s
+  for r in "$@"; do
+    for s in $(stems_for "$r"); do
+      [[ -f "$REPORT/convert/upcast/$s.summary.tsv" ]] && args+=("$s=$(title_for "$s")")
+    done
+  done
+  if [[ ${#args[@]} -eq 0 ]]; then log "skip upcast page (no upcast reports)"; return 0; fi
+  mkdir -p "$DEST"; log "upcast page -> $DEST/upcast.$EXT"
+  ctddump report upcast --report-dir "$REPORT" --format "$FORMAT" \
+    --title "Full casts: downcasts kept, upcasts dropped" -o "$DEST/upcast.$EXT" "${args[@]}"
 }
 
 # ---- Dispatch ------------------------------------------------------------
@@ -221,6 +240,7 @@ main() {
     for s in $(stems_for "$r"); do do_summary "$s"; done
   done
   REGION=""
+  do_upcast_page "${regions[@]}"
   log "done."
 }
 

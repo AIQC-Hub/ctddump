@@ -14,17 +14,23 @@ ctddump concat header  [OPTIONS] <src_dir> <output_file>
 
 By default the merge re-assigns `profile_no` and `observation_no` so that
 profile numbers are unique and sequential within each platform, and
-**sorts each profile's observations by increasing pressure**. Its behaviour
+**sorts each profile's observations by increasing pressure**. Before the sort,
+it keeps the **downcast of a full down-and-up CTD cast** and drops the upcast
+(see [Full casts](#full-casts-keep-the-downcast)). Its behaviour
 is controlled by a few flags:
 
 | Flag | Effect |
 |------|--------|
-| *(default)* | Renumber; sort by `platform_code, profile_timestamp, longitude, latitude, pres`; drop rows with missing `pres`; use all cores. |
+| *(default)* | Renumber; sort by `platform_code, profile_timestamp, longitude, latitude, pres`; drop rows with missing `pres`; drop the upcast of full casts; use all cores. |
 | `--no-renumber` | Merge as-is, without re-assigning `profile_no` / `observation_no`. |
 | `--no-pres-sort` | Sort without `pres`, keeping each profile's observations in their original source order instead of reordering by pressure. |
 | `--keep-na-pres` | Keep rows whose `pres` is null/NaN (dropped by default). |
 | `--threads N` | Cap the worker count (default: all cores). `--threads 1` is the sequential, lowest-memory path. |
 | `--pattern <GLOB>` | Merge only files whose name matches the pattern. |
+| `--upcast drop\|keep` | `drop` (default) keeps the downcast of a full cast and drops the upcast; `keep` sorts both passes together, as ctddump 0.37.2 and earlier did. |
+| `--min-upcast-levels N` | Fewest levels a pass needs to count as a downcast or an upcast (default: 5). |
+| `--min-upcast-rise F` | Smallest rise of an upcast (and descent of a downcast), as a fraction of the record's pressure range (default: 0.5). |
+| `--upcast-report <PREFIX>` | Write the casts handled to `<PREFIX>.summary.tsv`, `.profiles.tsv` and `.platforms.tsv`. |
 
 > Renumbering processes platform ranges in parallel via temporary files in the
 > output folder. Higher thread counts are faster but use more memory, **the
@@ -53,6 +59,43 @@ the order each step produces. To list the profiles whose source order is not
 increasing in pressure, run [`checkpres`](./checkpres.md) on the same directory
 before merging.
 
+### Full casts: keep the downcast
+
+A full CTD cast goes down to depth and comes back up to the surface. Sorting
+both passes by pressure would interleave them: every pressure would hold one
+value from the way down and one from the way up, and any test that compares
+neighbouring levels would compare the two passes. So, before the sort, the
+merge keeps the downcast (the standard CTD profile) and drops the upcast. An
+upcast level is dropped whole, every variable with its QC flags and data mode;
+the downcast and the profile's time and position are untouched.
+
+The check reads each source **record** (one `profile_no` of one file) in its
+stored order, using only levels with a pressure. Let `k` be its deepest level.
+With the defaults, a pass needs at least 5 levels and must span at least half of
+the record's pressure range (`pres_max - pres_min`):
+
+- **A full cast in one record**: the levels before `k` form a downcast and the
+  levels after `k` an upcast. The levels after `k` are dropped.
+- **A cast split over records**: records of the same file, platform, time and
+  position (the records the merge joins into one profile), where at least one is
+  a downcast (deepest level at or near its end, no upcast after it) and at least
+  one an upcast (deepest level at or near its start, no downcast before it). The
+  upcast records are dropped; the downcast records are joined and sorted.
+- **Upcast records only**: kept and sorted as before, since they are the only
+  copy, and counted.
+- **Everything else** is sorted as before: records stored bottom up, small steps
+  back from ship heave, a single stray level, and short records whose deepest
+  level has too few levels on either side to tell.
+
+`--upcast keep` turns the check off and reproduces the output of ctddump 0.37.2.
+With `--upcast-report <PREFIX>` the merge writes three TSVs:
+
+| File | Content |
+|------|---------|
+| `<PREFIX>.summary.tsv` | One row: the settings, casts in one record, casts split over records, groups with upcast records only, upcast records and levels dropped, platforms and files. |
+| `<PREFIX>.profiles.tsv` | One row per cast handled: `filename`, `platform_code`, `profile_no` (every record of the cast, comma-separated), `profile_no_dropped`, `profile_timestamp`, `longitude`, `latitude`, `case` (`one_record`, `split_records` or `up_only`), `n_kept`, `n_dropped`, `pres_min_kept`, `pres_max_kept`. |
+| `<PREFIX>.platforms.tsv` | The same counts by platform, with the first and last date. |
+
 ### Examples
 
 ```bash
@@ -73,6 +116,12 @@ ctddump concat convert --threads 1 ./parquet merged.parquet
 
 # Merge only a subset
 ctddump concat convert --pattern "AR_PR_CT_*.parquet" ./parquet merged.parquet
+
+# Report the full casts whose upcast was dropped
+ctddump concat convert --upcast-report report/upcast/merged ./parquet merged.parquet
+
+# Keep both passes of full casts (ctddump 0.37.2 behaviour)
+ctddump concat convert --upcast keep ./parquet merged.parquet
 ```
 
 ## `concat header`

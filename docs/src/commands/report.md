@@ -2,13 +2,16 @@
 
 Summarise a produced **Parquet** data file or **YAML** header file as a
 text report, TSV (default), plain text, or JSON, or assemble a multi-section
-**summary page** (`report summary`) from the per-stage TSV reports.
+**summary page** (`report summary`) from the per-stage TSV reports, or one page
+on the full down-and-up casts of several products (`report upcast`).
 
 ```
 ctddump report parquet [--level global|platform|profile] [--format tsv|text|json] <src.parquet> [dest]
 ctddump report yaml    [--format tsv|text|json] <src.yaml> [dest]
 ctddump report summary [--report-dir report] [--out-dir output] [--format md|html]
                        [--title TEXT] [--note TEXT]... [-o dest] <stem>
+ctddump report upcast  [--report-dir report] [--format md|html] [--title TEXT]
+                       [--check TSV] [-o dest] <stem[=label]>...
 ```
 
 The report is written to `dest`, or to **stdout** when `dest` is omitted (so it
@@ -92,6 +95,7 @@ paths under `--report-dir` (default `report`) and `--out-dir` (default `output`)
 | File summary | `report/header/<stem>.yaml.tsv` |
 | Conversion | `report/convert/<stem>.parquet.tsv` |
 | Pressure order | `report/convert/checkpres/<stem>.summary.tsv` and `.platforms.tsv` |
+| Full casts | `report/convert/upcast/<stem>.summary.tsv`, `.profiles.tsv` and `.platforms.tsv` (from `concat convert --upcast-report`) |
 | Cleaning → Drop bad QC | `report/clean/dropqc/<stem>.parquet.tsv` |
 | Cleaning → Drop all-NA profiles | `report/clean/dropna/<stem>.parquet.tsv` |
 | Cleaning → Filter by region | `report/clean/filter/<stem>.parquet.tsv` |
@@ -190,4 +194,34 @@ ctddump report summary nrt_bo_bo --report-dir report --out-dir output \
   --format html --title "Baltic Sea: Near Real Time, regional product (BO)" \
   --note "Each source file holds a single platform." \
   -o summary/nrt_bo_bo.html
+```
+
+The **Full casts** section gives the settings and counts of the
+[upcast check](./concat.md#full-casts-keep-the-downcast), a breakdown by case
+(casts, records, and levels kept and dropped), the 10 casts that lost the most
+levels (file, records, time, and pressure kept, for checking by hand), and the
+10 platforms with the most levels dropped.
+
+## `report upcast`
+
+One page on the full down-and-up casts of several products, from the files
+under `<report-dir>/convert/upcast/`. Each product is given as a stem, optionally
+with a label (`nrt_mo_gl="Mediterranean GL"`); a product without reports is left
+out, and so is any section whose files are absent.
+
+| Section | Source file(s) |
+|---------|----------------|
+| By product | `<stem>.summary.tsv` of each product, with a total row |
+| Settings | `sweep/L<levels>_R<rise>/<stem>.summary.tsv`: the same counts at other settings, written by `convert_data.sh sweep` |
+| Casts to check | `check.tsv` (or `--check TSV`), looked up in each product's `<stem>.profiles.tsv` |
+
+The casts-to-check file is a TSV with the columns `filename` and `profile_no`,
+and optionally `stem` (look in one product only) and `expected` (free text shown
+beside the result). Each row gets what the merge did to that record: dropped or
+kept as part of a split cast, trimmed as a full cast in one record, kept as an
+upcast-only record, or not handled (sorted as before).
+
+```bash
+ctddump report upcast nrt_mo_mo="Mediterranean MO" nrt_mo_gl="Mediterranean GL" \
+  cora_mo="Mediterranean CORA" -o summary/upcast.md
 ```

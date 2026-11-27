@@ -18,6 +18,7 @@ pub mod header;
 pub mod markdup;
 pub mod report;
 pub mod sqlite;
+pub mod upcast;
 
 use cli::{Cli, Commands, ConvertFormat, BatchSubcommand, BatchConvertFormat, BatchHeaderFormat, HeaderFormat, ConcatSubcommand, ReportSubcommand, FilterMode};
 use concat::ConcatConfig;
@@ -274,13 +275,21 @@ fn dispatch_header(format: HeaderFormat) -> Result<Config, Box<dyn Error>> {
 
 fn dispatch_concat(subcommand: ConcatSubcommand) -> Result<Config, Box<dyn Error>> {
     match subcommand {
-        ConcatSubcommand::Convert { src_dir, output, pattern, no_renumber, no_pres_sort, keep_na_pres, threads } => {
+        ConcatSubcommand::Convert {
+            src_dir, output, pattern, no_renumber, no_pres_sort, keep_na_pres, threads,
+            upcast, min_upcast_levels, min_upcast_rise, upcast_report,
+        } => {
+            if !(0.0..=1.0).contains(&min_upcast_rise) {
+                return Err(format!("--min-upcast-rise must be between 0 and 1, got {}", min_upcast_rise).into());
+            }
             let mut config = ConcatConfig::default();
             if let Some(p) = pattern { config.pattern = p; }
             if no_renumber { config.renumber = false; }
             if no_pres_sort { config.sort_by_pres = false; }
             if keep_na_pres { config.drop_na_pres = false; }
             config.threads = threads;
+            config.upcast = upcast::UpcastConfig { mode: upcast, min_levels: min_upcast_levels, min_rise: min_upcast_rise };
+            config.upcast_report = upcast_report;
             concat::run_concat_parquet(&src_dir, &output, &config)?;
             Ok(Config { module: "concat".to_string(), target: "convert".to_string(), args: vec![] })
         }
@@ -315,6 +324,24 @@ fn dispatch_report(subcommand: ReportSubcommand) -> Result<Config, Box<dyn Error
                 },
             )?;
             Ok(Config { module: "report".to_string(), target: "summary".to_string(), args: vec![] })
+        }
+        ReportSubcommand::Upcast { stems, report_dir, format, title, check, output } => {
+            let stems: Vec<(String, String)> = stems
+                .iter()
+                .map(|s| match s.split_once('=') {
+                    Some((stem, label)) => (stem.to_string(), label.to_string()),
+                    None => (s.clone(), s.clone()),
+                })
+                .collect();
+            report::upcast::run(report::upcast::Opts {
+                report_dir: &report_dir,
+                format,
+                title: title.as_deref(),
+                stems: &stems,
+                check: check.as_deref(),
+                output: output.as_deref(),
+            })?;
+            Ok(Config { module: "report".to_string(), target: "upcast".to_string(), args: vec![] })
         }
     }
 }

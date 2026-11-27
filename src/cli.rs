@@ -294,6 +294,31 @@ pub enum ReportSubcommand {
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
     },
+    /// Assemble one Markdown or HTML page on the full down-and-up casts of several
+    /// products, from the upcast TSVs that `concat convert --upcast-report` writes
+    /// (plus a settings sweep and a list of casts to check, when present)
+    #[command(name = "upcast")]
+    Upcast {
+        /// Products in page order, as STEM or STEM=LABEL (e.g. nrt_mo_gl="Mediterranean GL")
+        #[arg(required = true, value_name = "STEM[=LABEL]")]
+        stems: Vec<String>,
+        /// Root of the report/ TSV tree (reads <DIR>/convert/upcast/)
+        #[arg(long, default_value = "report")]
+        report_dir: PathBuf,
+        /// Page format
+        #[arg(long, value_enum, default_value_t = SummaryFormat::Md)]
+        format: SummaryFormat,
+        /// Page title (default: `Full casts`)
+        #[arg(long)]
+        title: Option<String>,
+        /// Casts to check: a TSV with `filename` and `profile_no`, optionally `stem`
+        /// and `expected` (default: <report-dir>/convert/upcast/check.tsv, if present)
+        #[arg(long, value_name = "TSV")]
+        check: Option<PathBuf>,
+        /// Output file (default: stdout)
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
 }
 
 // ── Filter mode ───────────────────────────────────────────────────────────────
@@ -337,6 +362,22 @@ pub enum ConcatSubcommand {
         /// lowest-memory path; ignored with --no-renumber)
         #[arg(short, long)]
         threads: Option<usize>,
+        /// Full down-and-up casts: `drop` keeps the downcast and drops the upcast
+        /// before the pressure sort; `keep` sorts both passes together (as in
+        /// ctddump 0.37.2 and earlier)
+        #[arg(long, value_enum, value_name = "MODE", default_value_t = crate::upcast::UpcastMode::Drop)]
+        upcast: crate::upcast::UpcastMode,
+        /// Fewest levels a pass needs to count as a downcast or an upcast
+        #[arg(long, value_name = "N", default_value_t = crate::upcast::DEFAULT_MIN_LEVELS)]
+        min_upcast_levels: usize,
+        /// Smallest rise of an upcast (and descent of a downcast), as a fraction of
+        /// the record's pressure span
+        #[arg(long, value_name = "FRACTION", default_value_t = crate::upcast::DEFAULT_MIN_RISE)]
+        min_upcast_rise: f64,
+        /// Write the casts handled to <PREFIX>.summary.tsv, .profiles.tsv and
+        /// .platforms.tsv
+        #[arg(long, value_name = "PREFIX")]
+        upcast_report: Option<PathBuf>,
     },
     /// Merge header YAML files into a single YAML file
     #[command(name = "header")]

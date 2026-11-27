@@ -328,6 +328,13 @@ main() {
   done
   REGION=""
 
+  # The cross-product page on full casts, when summary_data.sh wrote one.
+  if [[ -f "$SRC/upcast.md" ]]; then
+    printf '\n# All products\n\n- [Full casts](./upcast.md)\n' >> "$summary"
+    cp "$SRC/upcast.md" "$work/src/upcast.md"
+    log "add upcast -> Full casts"
+  fi
+
   if [[ "$n" == 0 ]]; then
     echo "Error: no summary pages found in '$SRC'. Run summary_data.sh first (-f md)." >&2
     return 1

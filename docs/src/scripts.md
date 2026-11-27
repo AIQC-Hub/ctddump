@@ -205,7 +205,7 @@ Each product's directory is downloaded under `source/` (override with
 ## `convert_data.sh`
 
 Converts the downloaded NetCDF to Parquet and metadata. Commands: `process`,
-`report`, `all` *(default)*. The default runs `process` and then `report`, so
+`report`, `all` *(default)*, and `sweep`. The default runs `process` and then `report`, so
 the summaries in `report/` always match the data just converted; `process` alone
 leaves any earlier reports in place unchanged.
 
@@ -213,6 +213,7 @@ leaves any earlier reports in place unchanged.
 scripts/convert_data.sh                    # process + report, all regions
 scripts/convert_data.sh process arctic     # just convert + merge the Arctic
 scripts/convert_data.sh report             # rewrite the reports from the merged outputs
+scripts/convert_data.sh sweep mediterranean  # upcast counts at other settings
 ```
 
 Reads the source NetCDF from `source/` (`-s/--src`); writes merged Parquet to
@@ -221,7 +222,11 @@ Reads the source NetCDF from `source/` (`-s/--src`); writes merged Parquet to
 
 The merge runs `concat convert` with its defaults, so **the merged Parquet has
 each profile's observations sorted by increasing pressure**, and observations
-without a pressure value are dropped. Every later phase works on this order.
+without a pressure value are dropped. Full down-and-up casts keep their
+downcast and lose their upcast; the merge writes the casts it handled to
+`report/convert/upcast/<stem>.profiles.tsv`, `.platforms.tsv` and `.summary.tsv`,
+shown in the summary page's **Full casts** section. Every later phase works on
+this order.
 See [Row order and numbering](./output-schema.md#row-order-and-numbering).
 
 Because the merge hides the source order, the `report` command also runs
@@ -230,6 +235,13 @@ built from (`output/convert/<region>/<product>/`, kept after the merge) and
 writes `report/convert/checkpres/<stem>.profiles.tsv`, `.platforms.tsv` and
 `.summary.tsv`: the profiles whose pressure does not increase in the source
 order. The summary page shows them in its **Pressure order** section.
+
+`sweep` re-runs the merge's upcast check at a grid of settings, to choose its
+thresholds: every combination of `--sweep-levels` (default `"3 5 10"`) and
+`--sweep-rises` (default `"0.3 0.5 0.8"`). Each run writes only the upcast
+reports, to `report/convert/upcast/sweep/L<levels>_R<rise>/<stem>.*.tsv`; its
+merged Parquet is discarded, so the real merged output is untouched. It needs
+the per-file Parquet from `process`, and it is not part of `all`.
 
 ## `clean_data.sh`
 
@@ -302,6 +314,12 @@ product, showing how far each other product of the same region covers it. Run
 `compare_data.sh` before this phase to populate it; without those files the
 section is simply omitted.
 
+After the per-stem pages it writes one cross-product page, `summary/upcast.md`
+([`report upcast`](./commands/report.md#report-upcast)), on the full casts of
+every selected product that has upcast reports: the counts by product, the
+`convert_data.sh sweep` grid when present, and the casts listed in
+`report/convert/upcast/check.tsv` when that file exists.
+
 ```bash
 scripts/summary_data.sh                       # summary/<stem>.md for every unit
 scripts/summary_data.sh -y -f html baltic     # HTML pages, Baltic only, no prompt
@@ -325,7 +343,9 @@ Chapters are grouped into one part per region, in the same order the other
 scripts use. Each chapter's name comes from the page's own top-level heading (the
 title `summary_data.sh` gave it), so titles are defined in exactly one place. A
 region whose pages are absent is skipped rather than left as an empty part; if no
-pages are found at all, that is an error rather than an empty site.
+pages are found at all, that is an error rather than an empty site. The
+cross-product **Full casts** page, when `summary_data.sh` wrote one, goes last,
+under *All products*.
 
 The book is assembled in a temporary directory, so only the rendered site is left
 behind. This phase needs the Markdown pages, so run `summary_data.sh` with its
