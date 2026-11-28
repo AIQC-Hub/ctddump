@@ -13,9 +13,10 @@
 #   report      Summarise the merged Parquet/YAML outputs as TSV, and check the
 #               pressure order of the per-file Parquet (ctddump checkpres).
 #   all         process, then report.  (default)
-#   sweep       Re-run the merge's upcast detection at other settings (a grid of
-#               --min-upcast-levels and --min-upcast-rise) and write only its
-#               reports, to $REPORT/convert/upcast/sweep/L<levels>_R<rise>/. The
+#   sweep       Re-run the merge's upcast detection at the defaults and with one
+#               setting changed at a time (--min-upcast-levels, --min-upcast-rise,
+#               --min-upcast-dbar) and write only its reports, to
+#               $REPORT/convert/upcast/sweep/L<levels>_R<rise>_D<dbar>/. The
 #               merged Parquet of each run is discarded. Needs the per-file
 #               Parquet from `process`. Not part of `all`.
 #   help        Show this help.
@@ -39,8 +40,9 @@
 #                     for meaningful wall times pair it with --sequential.
 #   --time-log FILE   Write the --time measurements to FILE (implies --time),
 #                     so the screen keeps only the normal progress output.
-#   --sweep-levels "N ..."  levels for `sweep`             (default: "3 5 10")
-#   --sweep-rises "F ..."   rises for `sweep`              (default: "0.3 0.5 0.8")
+#   --sweep-levels "N ..."  levels tried by `sweep`        (default: "3 5 10")
+#   --sweep-rises "F ..."   rises tried by `sweep`         (default: "0.3 0.5 0.8")
+#   --sweep-dbars "F ..."   floors (dbar) tried by `sweep` (default: "2 5 10")
 #   -y, --yes         Skip the confirmation prompt and start immediately.
 #   -h, --help        Show this help.
 #
@@ -66,6 +68,9 @@ TIMING=0        # 1 → wrap each ctddump step in GNU time (--time)
 TIME_LOG=       # non-empty → write timing lines here, not to stderr (--time-log)
 SWEEP_LEVELS="3 5 10"      # sweep: --min-upcast-levels values
 SWEEP_RISES="0.3 0.5 0.8"  # sweep: --min-upcast-rise values
+SWEEP_DBARS="2 5 10"       # sweep: --min-upcast-dbar values
+# The defaults the sweep holds fixed while it changes one setting (ctddump's own).
+SWEEP_DEFAULT_LEVELS=5 SWEEP_DEFAULT_RISE=0.5 SWEEP_DEFAULT_DBAR=5
 
 # ---- Parse options -------------------------------------------------------
 # Options may appear anywhere; the remaining words are the command and regions.
@@ -91,6 +96,8 @@ while [[ $# -gt 0 ]]; do
     --sweep-levels=*) SWEEP_LEVELS="${1#*=}"; shift ;;
     --sweep-rises) SWEEP_RISES="${2:?--sweep-rises requires a value}"; shift 2 ;;
     --sweep-rises=*) SWEEP_RISES="${1#*=}"; shift ;;
+    --sweep-dbars) SWEEP_DBARS="${2:?--sweep-dbars requires a value}"; shift 2 ;;
+    --sweep-dbars=*) SWEEP_DBARS="${1#*=}"; shift ;;
     -y|--yes)     ASSUME_YES=1; shift ;;
     -h|--help)    usage; exit 0 ;;
     --)           shift; ARGS+=("$@"); break ;;
@@ -369,10 +376,18 @@ report_unit() {  # <region> <product: regional|gl|cora>
 }
 
 # ---- Upcast settings sweep (sweep command) --------------------------------
-# For each setting in the grid, merge the unit's per-file Parquet again with that
-# setting and keep only the upcast reports; the merged Parquet goes to a temp file
-# beside the real one and is removed. report summary / report upcast pick the
-# results up from $REPORT/convert/upcast/sweep/.
+# Merge the unit's per-file Parquet again at the defaults and with one setting
+# changed at a time, keeping only the upcast reports; the merged Parquet goes to
+# a temp file beside the real one and is removed. report upcast and report
+# upcast-plots pick the results up from $REPORT/convert/upcast/sweep/.
+sweep_settings() {  # -> "levels rise dbar" lines: the defaults, then one change each
+  local L="$SWEEP_DEFAULT_LEVELS" R="$SWEEP_DEFAULT_RISE" D="$SWEEP_DEFAULT_DBAR" v
+  echo "$L $R $D"
+  for v in $SWEEP_LEVELS; do [[ "$v" == "$L" ]] || echo "$v $R $D"; done
+  for v in $SWEEP_RISES;  do [[ "$v" == "$R" ]] || echo "$L $v $D"; done
+  for v in $SWEEP_DBARS;  do [[ "$v" == "$D" ]] || echo "$L $R $v"; done
+}
+
 sweep_unit() {  # <region> <product: regional|gl|cora>
   local r="$1" prod="$2" rc _nrtdir _corasub
   read -r rc _nrtdir _corasub <<<"$(region_meta "$r")"
@@ -383,18 +398,16 @@ sweep_unit() {  # <region> <product: regional|gl|cora>
     cora)     stem="cora_${rc}";      sub=cora ;;
   esac
   [[ -d "$P/$rc/$sub" ]] || { log "skip sweep $stem (missing $P/$rc/$sub)"; return 0; }
-  local tmp="$P/.sweep-$stem.parquet" l f pre
-  for l in $SWEEP_LEVELS; do
-    for f in $SWEEP_RISES; do
-      pre="$REPORT/convert/upcast/sweep/L${l}_R${f}/$stem"
-      mkdir -p "$(dirname "$pre")"
-      log "sweep $stem: levels $l, rise $f"
-      measure "sweep $stem L$l R$f" ctddump concat convert --threads "$THREADS" \
-        --min-upcast-levels "$l" --min-upcast-rise "$f" --upcast-report "$pre" \
-        "$P/$rc/$sub" "$tmp"
-      rm -f "$tmp"
-    done
-  done
+  local tmp="$P/.sweep-$stem.parquet" l f d pre
+  while read -r l f d; do
+    pre="$REPORT/convert/upcast/sweep/L${l}_R${f}_D${d}/$stem"
+    mkdir -p "$(dirname "$pre")"
+    log "sweep $stem: levels $l, rise $f, floor $d dbar"
+    measure "sweep $stem L$l R$f D$d" ctddump concat convert --threads "$THREADS" \
+      --min-upcast-levels "$l" --min-upcast-rise "$f" --min-upcast-dbar "$d" \
+      --upcast-report "$pre" "$P/$rc/$sub" "$tmp"
+    rm -f "$tmp"
+  done < <(sweep_settings)
 }
 
 # ---- Dispatch ------------------------------------------------------------

@@ -4,8 +4,8 @@
 //!
 //! - `<stem>.summary.tsv` and `<stem>.profiles.tsv`, written by
 //!   `concat convert --upcast-report`, for every stem given;
-//! - `sweep/L<levels>_R<rise>/<stem>.summary.tsv`, the same summaries at other
-//!   settings (written by `convert_data.sh sweep`), when present;
+//! - `sweep/L<levels>_R<rise>_D<dbar>/<stem>.summary.tsv`, the same summaries at
+//!   other settings (written by `convert_data.sh sweep`), when present;
 //! - a list of casts to check (`check.tsv`, or `--check`), when present: columns
 //!   `filename` and `profile_no`, and optionally `stem` (limit the lookup to one
 //!   product) and `expected` (free text shown beside the result).
@@ -40,16 +40,53 @@ const DESC_PRODUCTS: &str = "Full CTD casts found by the merge (`concat convert`
     over records of the same file, platform, time and position. Groups of upcast records only are \
     kept and sorted, since they are the only copy. Each product's own page breaks these down further.";
 
-const DESC_SWEEP: &str = "The same counts at other settings, to choose the thresholds. \"Levels\" is \
-    the fewest levels a pass needs (`--min-upcast-levels`); \"Rise\" is the smallest share of the \
-    record's pressure range it must span (`--min-upcast-rise`). The default row is marked.";
+const DESC_SWEEP: &str = "The same counts at the defaults and with one setting changed at a time. \
+    \"Levels\" is the fewest levels a pass needs (`--min-upcast-levels`), \"Rise\" the smallest share of \
+    the record's pressure range it must span (`--min-upcast-rise`), and \"Floor\" the smallest rise in \
+    dbar (`--min-upcast-dbar`). The pairs of a downcast and an upcast record are clear cut, so the \
+    split count should barely move; the count of full casts in one record should change little \
+    between neighbouring settings. The records whose outcome changes are plotted on the Full casts: \
+    records that change page.";
 
 const DESC_CHECK: &str = "Casts picked for checking by hand, with what the merge did to them at the \
     settings of the product table. A record not in a product's upcast list was not handled: it is \
     sorted as before.";
 
-/// The default settings, marked in the sweep tables.
-const DEFAULT_SETTING: (u64, &str) = (crate::upcast::DEFAULT_MIN_LEVELS as u64, "0.5");
+/// One sweep setting: levels, rise, floor (dbar).
+pub(super) type Setting = (u64, f64, f64);
+
+/// ctddump's default setting.
+pub(super) const DEFAULT_SETTING: Setting =
+    (crate::upcast::DEFAULT_MIN_LEVELS as u64, crate::upcast::DEFAULT_MIN_RISE, crate::upcast::DEFAULT_MIN_DBAR);
+
+/// Which single setting differs from the default: `default`, `levels`, `rise`,
+/// `floor`, or `several`.
+pub(super) fn changed(s: &Setting) -> &'static str {
+    let d = DEFAULT_SETTING;
+    match (s.0 != d.0, s.1 != d.1, s.2 != d.2) {
+        (false, false, false) => "default",
+        (true, false, false) => "levels",
+        (false, true, false) => "rise",
+        (false, false, true) => "floor",
+        _ => "several",
+    }
+}
+
+/// Order: the default, then levels, rise and floor changes, each by value.
+pub(super) fn setting_order(a: &Setting, b: &Setting) -> std::cmp::Ordering {
+    let rank = |s: &Setting| ["default", "levels", "rise", "floor", "several"].iter().position(|c| *c == changed(s)).unwrap();
+    rank(a)
+        .cmp(&rank(b))
+        .then(a.0.cmp(&b.0))
+        .then(a.1.total_cmp(&b.1))
+        .then(a.2.total_cmp(&b.2))
+}
+
+/// Trim a float for display: `0.5`, `5`, `2.5`.
+pub(super) fn fmt_num(v: f64) -> String {
+    let s = format!("{v}");
+    s.strip_suffix(".0").map(str::to_string).unwrap_or(s)
+}
 
 fn upcast_dir(report_dir: &Path) -> PathBuf {
     report_dir.join("convert/upcast")
@@ -106,7 +143,12 @@ fn products_section(dir: &Path, stems: &[(String, String)]) -> Result<Option<Sec
         }
         let t = Tsv::read(&path)?;
         let mode = first(&t, "upcast");
-        settings.insert((mode.clone(), first(&t, "min_upcast_levels"), first(&t, "min_upcast_rise")));
+        settings.insert((
+            mode.clone(),
+            first(&t, "min_upcast_levels"),
+            first(&t, "min_upcast_rise"),
+            first(&t, "min_upcast_dbar"),
+        ));
         let mut row = vec![label.clone(), if mode == "keep" { "kept".into() } else { "dropped".into() }];
         for (i, c) in COUNT_COLS.iter().enumerate() {
             let n = t.sum_u64(c);
@@ -128,11 +170,14 @@ fn products_section(dir: &Path, stems: &[(String, String)]) -> Result<Option<Sec
         rows.push(row);
     }
     let setting = if settings.len() == 1 {
-        let (mode, l, r) = settings.iter().next().unwrap();
+        let (mode, l, r, d) = settings.iter().next().unwrap();
         if mode == "keep" {
             "Settings: upcasts kept (`--upcast keep`).".to_string()
         } else {
-            format!("Settings: at least {l} levels per pass, rising at least {r} of the record's pressure range.")
+            format!(
+                "Settings: at least {l} levels per pass, rising at least {r} of the record's pressure range \
+                 and at least {d} dbar."
+            )
         }
     } else {
         "The products were merged with different settings; see each product's summary TSV.".to_string()
@@ -161,22 +206,21 @@ fn products_section(dir: &Path, stems: &[(String, String)]) -> Result<Option<Sec
     }))
 }
 
-/// `L<levels>_R<rise>` sub-directories of `sweep/`, sorted by levels then rise.
-fn sweep_settings(dir: &Path) -> Vec<(u64, String, PathBuf)> {
+/// `L<levels>_R<rise>_D<dbar>` sub-directories of `sweep/`, default first, then
+/// one change at a time.
+pub(super) fn sweep_settings(dir: &Path) -> Vec<(Setting, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir.join("sweep")) else { return Vec::new() };
-    let mut out: Vec<(u64, String, PathBuf)> = entries
+    let mut out: Vec<(Setting, PathBuf)> = entries
         .filter_map(|e| e.ok())
         .filter(|e| e.path().is_dir())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            let (l, r) = name.strip_prefix('L')?.split_once("_R")?;
-            r.parse::<f64>().ok()?;
-            Some((l.parse::<u64>().ok()?, r.to_string(), e.path()))
+            let (l, rest) = name.strip_prefix('L')?.split_once("_R")?;
+            let (r, d) = rest.split_once("_D")?;
+            Some(((l.parse().ok()?, r.parse().ok()?, d.parse().ok()?), e.path()))
         })
         .collect();
-    out.sort_by(|a, b| {
-        a.0.cmp(&b.0).then_with(|| a.1.parse::<f64>().unwrap().partial_cmp(&b.1.parse::<f64>().unwrap()).unwrap())
-    });
+    out.sort_by(|a, b| setting_order(&a.0, &b.0));
     out
 }
 
@@ -188,30 +232,55 @@ fn sweep_section(dir: &Path, stems: &[(String, String)]) -> Result<Option<Sectio
     let mut tables = Vec::new();
     for (stem, label) in stems {
         let mut rows = Vec::new();
-        for (l, r, path) in &settings {
+        let mut splits: Vec<(Setting, u64)> = Vec::new();
+        for (st, path) in &settings {
             let f = path.join(format!("{stem}.summary.tsv"));
             if !f.exists() {
                 continue;
             }
             let t = Tsv::read(&f)?;
-            let is_default = *l == DEFAULT_SETTING.0 && r.parse::<f64>().ok() == DEFAULT_SETTING.1.parse::<f64>().ok();
             let mut row = vec![
-                if is_default { format!("{l} (default)") } else { l.to_string() },
-                r.clone(),
+                changed(st).to_string(),
+                st.0.to_string(),
+                fmt_num(st.1),
+                fmt_num(st.2),
             ];
             for c in &COUNT_COLS[..5] {
                 row.push(fmt_int(t.sum_u64(c)));
             }
+            splits.push((*st, t.sum_u64("n_split_records")));
             rows.push(row);
         }
-        if !rows.is_empty() {
-            tables.push(Table {
-                title: Some(label.clone()),
-                desc: String::new(),
-                headers: strs(&["Levels", "Rise", "In one record", "Split", "Upcast only", "Records dropped", "Levels dropped"]),
-                rows,
-            });
+        if rows.is_empty() {
+            continue;
         }
+        // How far the split count moves across the settings.
+        let desc = match (splits.iter().find(|(s, _)| changed(s) == "default"), splits.iter().map(|s| s.1).min(), splits.iter().map(|s| s.1).max()) {
+            (Some((_, d)), Some(lo), Some(hi)) if *d > 0 => format!(
+                "Split casts range from {} to {} over these settings, {:.1}% around the default {}.",
+                fmt_int(lo),
+                fmt_int(hi),
+                100.0 * (hi - lo) as f64 / *d as f64,
+                fmt_int(*d)
+            ),
+            _ => String::new(),
+        };
+        tables.push(Table {
+            title: Some(label.clone()),
+            desc,
+            headers: strs(&[
+                "Changed",
+                "Levels",
+                "Rise",
+                "Floor (dbar)",
+                "In one record",
+                "Split",
+                "Upcast only",
+                "Records dropped",
+                "Levels dropped",
+            ]),
+            rows,
+        });
     }
     if tables.is_empty() {
         return Ok(None);

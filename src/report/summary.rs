@@ -293,7 +293,8 @@ const DESC_UPCAST: &str = "Full CTD casts, a downcast to depth followed by an up
     over records of the same file, platform, time and position (the upcast records are dropped \
     whole). Records with an upcast only are kept and sorted, since they are the only copy. A pass \
     counts when it has at least the minimum number of levels and spans at least the minimum share of \
-    the record's pressure range; everything else is sorted as before.";
+    the record's pressure range and the minimum number of decibars; everything else is sorted as \
+    before.";
 
 const DESC_UPCAST_CASES: &str = "The casts by how they were found. \"Records\" counts the source \
     records of these casts, \"Kept\" and \"Dropped\" their levels. An upcast-only group drops nothing.";
@@ -721,6 +722,7 @@ fn upcast_section(p: &StemPaths) -> Result<Option<Section>, Box<dyn Error>> {
         vec!["Upcasts".into(), if mode == "keep" { "kept (sorted with the downcast)".into() } else { "dropped".into() }],
         vec!["Minimum levels per pass".into(), first("min_upcast_levels")],
         vec!["Minimum rise (share of the pressure range)".into(), first("min_upcast_rise")],
+        vec!["Minimum rise (dbar)".into(), first("min_upcast_dbar")],
         vec!["Full casts in one record".into(), fmt_int(get("n_one_record"))],
         vec!["Casts split over records".into(), fmt_int(get("n_split_records"))],
         vec!["Groups with upcast records only (kept)".into(), fmt_int(get("n_up_only"))],

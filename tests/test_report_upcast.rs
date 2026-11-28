@@ -17,8 +17,9 @@ fn dispatch(args: &[&str]) {
 
 /// Merge the fixtures into two products (all files, and the split cast alone)
 /// and write their upcast reports, plus a two-setting sweep for the first.
-fn report_tree(root: &Path) -> std::path::PathBuf {
-    let (_g, src) = fixtures();
+/// Returns the report root, and the fixtures' guard and per-file Parquet dir.
+fn report_tree(root: &Path) -> (std::path::PathBuf, tempfile::TempDir, std::path::PathBuf) {
+    let (guard, src) = fixtures();
     let rep = root.join("report");
     let up = rep.join("convert/upcast");
     let out = root.join("out.parquet");
@@ -29,12 +30,15 @@ fn report_tree(root: &Path) -> std::path::PathBuf {
         &out,
         &["--threads", "1", "--pattern", "GL_PR_CT_SPLT*", "--upcast-report", &s(&up.join("cora_mo"))],
     );
-    for (l, r) in [("3", "0.5"), ("5", "0.5"), ("5", "0.99")] {
-        let pre = up.join(format!("sweep/L{l}_R{r}/nrt_mo_gl"));
+    for (l, r, d) in [("5", "0.5", "5"), ("3", "0.5", "5"), ("5", "0.99", "5"), ("5", "0.5", "2")] {
+        let pre = up.join(format!("sweep/L{l}_R{r}_D{d}/nrt_mo_gl"));
         run_concat(
             &src,
             &out,
-            &["--threads", "1", "--min-upcast-levels", l, "--min-upcast-rise", r, "--upcast-report", &s(&pre)],
+            &[
+                "--threads", "1", "--min-upcast-levels", l, "--min-upcast-rise", r, "--min-upcast-dbar", d,
+                "--upcast-report", &s(&pre),
+            ],
         );
     }
     fs::write(
@@ -47,13 +51,13 @@ fn report_tree(root: &Path) -> std::path::PathBuf {
          GL_PR_CT_BTUP\t3881\tnrt_mo_gl\tsorted\n",
     )
     .unwrap();
-    rep
+    (rep, guard, src)
 }
 
 #[test]
 fn summary_page_breaks_full_casts_down_by_case() {
     let dir = tempfile::tempdir().unwrap();
-    let rep = report_tree(dir.path());
+    let (rep, _g, _) = report_tree(dir.path());
     let dest = dir.path().join("s.md");
     dispatch(&[
         "report", "summary", "nrt_mo_gl",
@@ -82,7 +86,7 @@ fn summary_page_breaks_full_casts_down_by_case() {
 #[test]
 fn upcast_page_collects_products_sweep_and_checks() {
     let dir = tempfile::tempdir().unwrap();
-    let rep = report_tree(dir.path());
+    let (rep, _g, _) = report_tree(dir.path());
     let dest = dir.path().join("upcast.md");
     dispatch(&[
         "report", "upcast",
@@ -97,19 +101,22 @@ fn upcast_page_collects_products_sweep_and_checks() {
 
     // By product, with a total row (platforms and files not summed).
     assert!(md.contains("## By product"), "{md}");
-    assert!(md.contains("at least 5 levels per pass, rising at least 0.5"), "{md}");
+    assert!(md.contains("at least 5 levels per pass, rising at least 0.5 of the record's pressure range and at least 5 dbar"), "{md}");
     assert!(md.contains("| Mediterranean GL | dropped | 1 | 2 | 2 | 2 | 1,114 | 4 | 4 |"), "{md}");
     assert!(md.contains("| Mediterranean CORA | dropped | 0 | 2 | 0 | 2 | 967 | 1 | 1 |"), "{md}");
     assert!(md.contains("| All products |  | 1 | 4 | 2 | 4 | 2,081 |  |  |"), "{md}");
     assert!(!md.contains("Baltic GL"), "{md}");
 
-    // Sweep: settings sorted, default marked; at rise 0.99 the full cast is not found.
+    // Sweep: default first, then one change at a time; at rise 0.99 the full cast
+    // is not found, at a 2 dbar floor the shallow heave record is.
     assert!(md.contains("## Settings"), "{md}");
     assert!(md.contains("**Mediterranean GL**"), "{md}");
-    let l3 = md.find("| 3 | 0.5 |").unwrap();
-    let l5 = md.find("| 5 (default) | 0.5 | 1 | 2 | 2 | 2 | 1,114 |").unwrap();
-    let l5x = md.find("| 5 | 0.99 | 0 | 2 |").unwrap();
-    assert!(l3 < l5 && l5 < l5x, "{md}");
+    let d = md.find("| default | 5 | 0.5 | 5 | 1 | 2 | 2 | 2 | 1,114 |").expect("default row");
+    let l3 = md.find("| levels | 3 | 0.5 | 5 |").unwrap();
+    let r = md.find("| rise | 5 | 0.99 | 5 | 0 | 2 |").unwrap();
+    let f = md.find("| floor | 5 | 0.5 | 2 | 2 | 2 |").unwrap();
+    assert!(d < l3 && l3 < r && r < f, "{md}");
+    assert!(md.contains("Split casts range from 2 to 2 over these settings, 0.0% around the default 2."), "{md}");
     assert!(!md.contains("**Mediterranean CORA**"), "no sweep for cora_mo\n{md}");
 
     // Casts to check.
@@ -148,4 +155,49 @@ fn upcast_page_without_reports_has_no_sections() {
     ]);
     let md = fs::read_to_string(&dest).unwrap();
     assert!(md.contains("_No section source files were found._"), "{md}");
+}
+
+#[test]
+fn upcast_plots_page_shows_records_that_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rep, _g, src) = report_tree(dir.path());
+    let dest = dir.path().join("plots.md");
+    let product = format!("nrt_mo_gl={}=Mediterranean GL", src.display());
+    dispatch(&[
+        "report", "upcast-plots",
+        "--report-dir", rep.to_str().unwrap(),
+        "-o", dest.to_str().unwrap(),
+        &product,
+    ]);
+    let md = fs::read_to_string(&dest).unwrap();
+    assert!(md.starts_with("# Full casts: records that change\n"), "{md}");
+    // At rise 0.99 the full cast is sorted; at a 2 dbar floor the shallow record
+    // is trimmed; levels 3 changes nothing here.
+    assert!(md.contains("| Rise 0.99 | Mediterranean GL | 1 | trimmed to sorted: 1 |"), "{md}");
+    assert!(md.contains("| Floor 2 dbar | Mediterranean GL | 1 | sorted to trimmed: 1 |"), "{md}");
+    assert!(md.contains("| Levels 3 | Mediterranean GL | 0 |  |"), "{md}");
+    assert!(md.contains("### Rise 0.99 against the default"), "{md}");
+    assert!(md.contains("<b>GL_PR_CT_FULL</b> record 3469 (FULL)"), "{md}");
+    assert!(md.contains("default: trimmed; rise 0.99: sorted"), "{md}");
+    assert!(md.contains("<b>BO_PR_CT_SHAL</b> record 77 (SHAL)"), "{md}");
+    assert!(md.contains("2015-10-30 08:57:16, 7.30437, 43.63913; Mediterranean GL"), "{md}");
+    // One SVG per plotted record, with dropped levels in red (147 for FULL).
+    assert_eq!(md.matches("<svg").count(), 2, "{md}");
+    assert!(md.matches("fill=\"#d0453a\"").count() >= 147 + 10, "{md}");
+    assert!(!md.contains("Per-file Parquet not found"), "{md}");
+    assert!(!md.contains('\u{2014}'), "em dash in output");
+}
+
+#[test]
+fn upcast_plots_page_without_sweep_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("plots.md");
+    dispatch(&[
+        "report", "upcast-plots",
+        "--report-dir", dir.path().to_str().unwrap(),
+        "-o", dest.to_str().unwrap(),
+        "nrt_mo_gl=nowhere",
+    ]);
+    let md = fs::read_to_string(&dest).unwrap();
+    assert!(md.contains("No settings sweep was found"), "{md}");
 }

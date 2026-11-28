@@ -236,10 +236,11 @@ writes `report/convert/checkpres/<stem>.profiles.tsv`, `.platforms.tsv` and
 `.summary.tsv`: the profiles whose pressure does not increase in the source
 order. The summary page shows them in its **Pressure order** section.
 
-`sweep` re-runs the merge's upcast check at a grid of settings, to choose its
-thresholds: every combination of `--sweep-levels` (default `"3 5 10"`) and
-`--sweep-rises` (default `"0.3 0.5 0.8"`). Each run writes only the upcast
-reports, to `report/convert/upcast/sweep/L<levels>_R<rise>/<stem>.*.tsv`; its
+`sweep` re-runs the merge's upcast check to confirm its thresholds: at the
+defaults, and with one setting changed at a time to each value of
+`--sweep-levels` (default `"3 5 10"`), `--sweep-rises` (default `"0.3 0.5 0.8"`)
+and `--sweep-dbars` (default `"2 5 10"`). Each run writes only the upcast
+reports, to `report/convert/upcast/sweep/L<levels>_R<rise>_D<dbar>/<stem>.*.tsv`; its
 merged Parquet is discarded, so the real merged output is untouched. It needs
 the per-file Parquet from `process`, and it is not part of `all`.
 
@@ -317,8 +318,12 @@ section is simply omitted.
 After the per-stem pages it writes one cross-product page, `summary/upcast.md`
 ([`report upcast`](./commands/report.md#report-upcast)), on the full casts of
 every selected product that has upcast reports: the counts by product, the
-`convert_data.sh sweep` grid when present, and the casts listed in
-`report/convert/upcast/check.tsv` when that file exists.
+`convert_data.sh sweep` results when present, and the casts listed in
+`report/convert/upcast/check.tsv` when that file exists. When the sweep exists it
+also writes `summary/upcast-plots.md`
+([`report upcast-plots`](./commands/report.md#report-upcast-plots)): the records
+whose outcome changes with each setting, plotted from the per-file Parquet under
+`output/convert/<region>/<product>/`.
 
 ```bash
 scripts/summary_data.sh                       # summary/<stem>.md for every unit
@@ -345,7 +350,8 @@ title `summary_data.sh` gave it), so titles are defined in exactly one place. A
 region whose pages are absent is skipped rather than left as an empty part; if no
 pages are found at all, that is an error rather than an empty site. The
 cross-product **Full casts** page, when `summary_data.sh` wrote one, goes last,
-under *All products*.
+under *All products*, followed by **Full casts: records that change** when there
+is a plots page.
 
 The book is assembled in a temporary directory, so only the rendered site is left
 behind. This phase needs the Markdown pages, so run `summary_data.sh` with its

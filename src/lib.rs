@@ -277,10 +277,13 @@ fn dispatch_concat(subcommand: ConcatSubcommand) -> Result<Config, Box<dyn Error
     match subcommand {
         ConcatSubcommand::Convert {
             src_dir, output, pattern, no_renumber, no_pres_sort, keep_na_pres, threads,
-            upcast, min_upcast_levels, min_upcast_rise, upcast_report,
+            upcast, min_upcast_levels, min_upcast_rise, min_upcast_dbar, upcast_report,
         } => {
             if !(0.0..=1.0).contains(&min_upcast_rise) {
                 return Err(format!("--min-upcast-rise must be between 0 and 1, got {}", min_upcast_rise).into());
+            }
+            if min_upcast_dbar.is_nan() || min_upcast_dbar < 0.0 {
+                return Err(format!("--min-upcast-dbar must be 0 or more, got {}", min_upcast_dbar).into());
             }
             let mut config = ConcatConfig::default();
             if let Some(p) = pattern { config.pattern = p; }
@@ -288,7 +291,12 @@ fn dispatch_concat(subcommand: ConcatSubcommand) -> Result<Config, Box<dyn Error
             if no_pres_sort { config.sort_by_pres = false; }
             if keep_na_pres { config.drop_na_pres = false; }
             config.threads = threads;
-            config.upcast = upcast::UpcastConfig { mode: upcast, min_levels: min_upcast_levels, min_rise: min_upcast_rise };
+            config.upcast = upcast::UpcastConfig {
+                mode: upcast,
+                min_levels: min_upcast_levels,
+                min_rise: min_upcast_rise,
+                min_dbar: min_upcast_dbar,
+            };
             config.upcast_report = upcast_report;
             concat::run_concat_parquet(&src_dir, &output, &config)?;
             Ok(Config { module: "concat".to_string(), target: "convert".to_string(), args: vec![] })
@@ -342,6 +350,27 @@ fn dispatch_report(subcommand: ReportSubcommand) -> Result<Config, Box<dyn Error
                 output: output.as_deref(),
             })?;
             Ok(Config { module: "report".to_string(), target: "upcast".to_string(), args: vec![] })
+        }
+        ReportSubcommand::UpcastPlots { products, report_dir, format, title, per_comparison, output } => {
+            let mut parsed = Vec::new();
+            for p in &products {
+                let mut parts = p.splitn(3, '=');
+                let stem = parts.next().unwrap_or_default().to_string();
+                let Some(dir) = parts.next() else {
+                    return Err(format!("expected STEM=DIR[=LABEL], got '{p}'").into());
+                };
+                let label = parts.next().map_or_else(|| stem.clone(), str::to_string);
+                parsed.push(report::upcast_plots::Product { stem, parquet_dir: dir.into(), label });
+            }
+            report::upcast_plots::run(report::upcast_plots::Opts {
+                report_dir: &report_dir,
+                format,
+                title: title.as_deref(),
+                products: &parsed,
+                per_comparison,
+                output: output.as_deref(),
+            })?;
+            Ok(Config { module: "report".to_string(), target: "upcast-plots".to_string(), args: vec![] })
         }
     }
 }

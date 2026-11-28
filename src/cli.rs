@@ -319,6 +319,31 @@ pub enum ReportSubcommand {
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
     },
+    /// Plot the records whose upcast outcome changes between the default and
+    /// another setting of the settings sweep, as a Markdown (inline SVG) or HTML
+    /// page
+    #[command(name = "upcast-plots")]
+    UpcastPlots {
+        /// Products in page order, as STEM=PARQUET_DIR or STEM=PARQUET_DIR=LABEL,
+        /// where PARQUET_DIR holds the product's per-file Parquet
+        #[arg(required = true, value_name = "STEM=DIR[=LABEL]")]
+        products: Vec<String>,
+        /// Root of the report/ TSV tree (reads <DIR>/convert/upcast/sweep/)
+        #[arg(long, default_value = "report")]
+        report_dir: PathBuf,
+        /// Page format
+        #[arg(long, value_enum, default_value_t = SummaryFormat::Md)]
+        format: SummaryFormat,
+        /// Page title (default: `Full casts: records that change`)
+        #[arg(long)]
+        title: Option<String>,
+        /// Records plotted for each setting compared with the default
+        #[arg(long, value_name = "N", default_value_t = 10)]
+        per_comparison: usize,
+        /// Output file (default: stdout)
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
 }
 
 // ── Filter mode ───────────────────────────────────────────────────────────────
@@ -374,8 +399,11 @@ pub enum ConcatSubcommand {
         /// the record's pressure span
         #[arg(long, value_name = "FRACTION", default_value_t = crate::upcast::DEFAULT_MIN_RISE)]
         min_upcast_rise: f64,
-        /// Write the casts handled to <PREFIX>.summary.tsv, .profiles.tsv and
-        /// .platforms.tsv
+        /// Smallest rise of an upcast (and descent of a downcast), in dbar
+        #[arg(long, value_name = "DBAR", default_value_t = crate::upcast::DEFAULT_MIN_DBAR)]
+        min_upcast_dbar: f64,
+        /// Write the casts handled and the records looked at to
+        /// <PREFIX>.summary.tsv, .profiles.tsv, .platforms.tsv and .measures.tsv
         #[arg(long, value_name = "PREFIX")]
         upcast_report: Option<PathBuf>,
     },

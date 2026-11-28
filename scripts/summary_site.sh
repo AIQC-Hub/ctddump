@@ -328,11 +328,16 @@ main() {
   done
   REGION=""
 
-  # The cross-product page on full casts, when summary_data.sh wrote one.
+  # The cross-product pages on full casts, when summary_data.sh wrote them.
   if [[ -f "$SRC/upcast.md" ]]; then
     printf '\n# All products\n\n- [Full casts](./upcast.md)\n' >> "$summary"
     cp "$SRC/upcast.md" "$work/src/upcast.md"
     log "add upcast -> Full casts"
+    if [[ -f "$SRC/upcast-plots.md" ]]; then
+      printf -- '- [Full casts: records that change](./upcast-plots.md)\n' >> "$summary"
+      cp "$SRC/upcast-plots.md" "$work/src/upcast-plots.md"
+      log "add upcast-plots -> Full casts: records that change"
+    fi
   fi
 
   if [[ "$n" == 0 ]]; then

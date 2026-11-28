@@ -5,4 +5,5 @@ pub mod format;
 pub mod parquet;
 pub mod summary;
 pub mod upcast;
+pub mod upcast_plots;
 pub mod yaml;

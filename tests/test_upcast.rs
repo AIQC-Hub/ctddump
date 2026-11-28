@@ -61,6 +61,7 @@ fn test_upcast_drop_default() {
     assert_eq!(s["upcast"], "drop");
     assert_eq!(s["min_upcast_levels"], "5");
     assert_eq!(s["min_upcast_rise"], "0.5");
+    assert_eq!(s["min_upcast_dbar"], "5");
     assert_eq!(s["n_one_record"], "1");
     assert_eq!(s["n_split_records"], "2");
     assert_eq!(s["n_up_only"], "2"); // BTUP and UPON
@@ -86,6 +87,43 @@ fn test_upcast_drop_default() {
     assert_eq!(upon[idx("profile_no")], "10,11");
     assert_eq!(upon[idx("n_dropped")], "0");
     assert_eq!(profiles.len(), 1 + 5);
+
+    assert_eq!(splt[idx("pres_deepest")], "330.9");
+    assert_eq!(splt[idx("rise_dbar")], format!("{:.4}", 330.9f32 as f64 - 4.3f32 as f64));
+    assert_eq!(splt[idx("rise_share")], "1.0000");
+    let full = profiles.iter().find(|r| r[idx("platform_code")] == "FULL").unwrap();
+    assert_eq!(full[idx("rise_dbar")], format!("{:.4}", 277.36f32 as f64 - 9.98f32 as f64));
+
+    // Measures: every record with levels after its deepest, and every record of
+    // a group with an up record.
+    let measures = read_tsv(&PathBuf::from(format!("{}.measures.tsv", report.display())));
+    let mh = &measures[0];
+    let mi = |name: &str| mh.iter().position(|c| c == name).unwrap();
+    let get = |pc: &str, pn: &str| {
+        measures.iter().find(|r| r[mi("platform_code")] == pc && r[mi("profile_no")] == pn).cloned()
+    };
+    let row = |pc: &str, pn: &str| {
+        let r = get(pc, pn).unwrap_or_else(|| panic!("{pc} {pn} missing"));
+        (r[mi("class")].clone(), r[mi("outcome")].clone())
+    };
+    assert_eq!(row("SPLT", "5048"), ("down".into(), "kept_down".into()));
+    assert_eq!(row("SPLT", "5049"), ("up".into(), "dropped".into()));
+    assert_eq!(row("FULL", "3469"), ("full".into(), "trimmed".into()));
+    assert_eq!(row("HEAV", "4639"), ("down".into(), "sorted".into()));
+    assert_eq!(row("STRY", "106"), ("down".into(), "sorted".into()));
+    assert_eq!(row("BTUP", "3881"), ("up".into(), "kept_up_only".into()));
+    assert_eq!(row("UPON", "11"), ("up".into(), "kept_up_only".into()));
+    assert_eq!(row("SHAL", "77"), ("neither".into(), "sorted".into()));
+    let full_m = get("FULL", "3469").unwrap();
+    assert_eq!(full_m[mi("n_obs")], "447");
+    assert_eq!(full_m[mi("deepest_index")], "299");
+    assert_eq!(full_m[mi("n_after")], "147");
+    assert_eq!(full_m[mi("pres_first")], "2.09");
+    assert!((full_m[mi("pres_last")].parse::<f32>().unwrap() - 9.98).abs() < 1e-3);
+    let shal = get("SHAL", "77").unwrap();
+    assert_eq!(shal[mi("rise_dbar")], "2.5000");
+    assert!(shal[mi("rise_share")].starts_with("0.83"), "{shal:?}");
+    assert_eq!(measures.len(), 1 + 11); // SPLT x4, FULL, HEAV, STRY, BTUP, UPON x2, SHAL
 
     let platforms = read_tsv(&PathBuf::from(format!("{}.platforms.tsv", report.display())));
     assert_eq!(platforms.len(), 1 + 4);
@@ -127,6 +165,12 @@ fn test_upcast_thresholds() {
     run_concat(&src, &out, &["--threads", "1", "--min-upcast-rise", "0.99"]);
     let (p, _) = profile(&read(&out), "FULL", T0);
     assert_eq!(p.len(), 447);
+    // The shallow heave record: sorted at the 5 dbar floor, a full cast at 2.
+    let (p, _) = profile(&read(&out), "SHAL", T0);
+    assert_eq!(p.len(), 30);
+    run_concat(&src, &out, &["--threads", "1", "--min-upcast-dbar", "2"]);
+    let (p, _) = profile(&read(&out), "SHAL", T0);
+    assert_eq!(p.len(), 20);
     // Too many levels required for the 147-level upcast.
     run_concat(&src, &out, &["--threads", "1", "--min-upcast-levels", "200"]);
     let (p, _) = profile(&read(&out), "FULL", T0);

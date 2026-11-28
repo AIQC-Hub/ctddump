@@ -30,7 +30,8 @@ is controlled by a few flags:
 | `--upcast drop\|keep` | `drop` (default) keeps the downcast of a full cast and drops the upcast; `keep` sorts both passes together, as ctddump 0.37.2 and earlier did. |
 | `--min-upcast-levels N` | Fewest levels a pass needs to count as a downcast or an upcast (default: 5). |
 | `--min-upcast-rise F` | Smallest rise of an upcast (and descent of a downcast), as a fraction of the record's pressure range (default: 0.5). |
-| `--upcast-report <PREFIX>` | Write the casts handled to `<PREFIX>.summary.tsv`, `.profiles.tsv` and `.platforms.tsv`. |
+| `--min-upcast-dbar D` | Smallest rise of an upcast (and descent of a downcast), in dbar (default: 5). |
+| `--upcast-report <PREFIX>` | Write the casts handled and the records looked at to `<PREFIX>.summary.tsv`, `.profiles.tsv`, `.platforms.tsv` and `.measures.tsv`. |
 
 > Renumbering processes platform ranges in parallel via temporary files in the
 > output folder. Higher thread counts are faster but use more memory, **the
@@ -71,8 +72,12 @@ the downcast and the profile's time and position are untouched.
 
 The check reads each source **record** (one `profile_no` of one file) in its
 stored order, using only levels with a pressure. Let `k` be its deepest level.
+The **rise** is how far the levels after `k` come back up (`pres_max` minus the
+shallowest of them), the **descent** how far the levels before `k` go down to it.
 With the defaults, a pass needs at least 5 levels and must span at least half of
-the record's pressure range (`pres_max - pres_min`):
+the record's pressure range (`pres_max - pres_min`) and at least 5 dbar. The
+floor in dbar keeps a shallow record that steps back a metre or two, from ship
+heave, from counting as a cast just because its span is small:
 
 - **A full cast in one record**: the levels before `k` form a downcast and the
   levels after `k` an upcast. The levels after `k` are dropped.
@@ -88,13 +93,14 @@ the record's pressure range (`pres_max - pres_min`):
   level has too few levels on either side to tell.
 
 `--upcast keep` turns the check off and reproduces the output of ctddump 0.37.2.
-With `--upcast-report <PREFIX>` the merge writes three TSVs:
+With `--upcast-report <PREFIX>` the merge writes four TSVs:
 
 | File | Content |
 |------|---------|
 | `<PREFIX>.summary.tsv` | One row: the settings, casts in one record, casts split over records, groups with upcast records only, upcast records and levels dropped, platforms and files. |
-| `<PREFIX>.profiles.tsv` | One row per cast handled: `filename`, `platform_code`, `profile_no` (every record of the cast, comma-separated), `profile_no_dropped`, `profile_timestamp`, `longitude`, `latitude`, `case` (`one_record`, `split_records` or `up_only`), `n_kept`, `n_dropped`, `pres_min_kept`, `pres_max_kept`. |
+| `<PREFIX>.profiles.tsv` | One row per cast handled: `filename`, `platform_code`, `profile_no` (every record of the cast, comma-separated), `profile_no_dropped`, `profile_timestamp`, `longitude`, `latitude`, `case` (`one_record`, `split_records` or `up_only`), `n_kept`, `n_dropped`, `pres_min_kept`, `pres_max_kept`, `pres_deepest`, and the upcast record's `rise_dbar` and `rise_share` (the trimmed record of a full cast, or the up record that rises most). |
 | `<PREFIX>.platforms.tsv` | The same counts by platform, with the first and last date. |
+| `<PREFIX>.measures.tsv` | One row per record the check looked at, including those it left alone: every record with levels after its deepest, and every record of a group with an upcast record. Columns: `filename`, `platform_code`, `profile_no`, `profile_timestamp`, `longitude`, `latitude`, `n_obs` (rows), `n_pres` (levels with a pressure), `pres_first`, `pres_last`, `pres_min`, `pres_max`, `deepest_index` (0-based, into the levels with a pressure), `n_after`, `descent_dbar`, `descent_share`, `rise_dbar`, `rise_share`, `class` (`full`, `down`, `up` or `neither`) and `outcome` (`trimmed`, `dropped`, `kept_down`, `kept_up_only` or `sorted`). With these, the thresholds can be set in the gaps of the distributions. |
 
 ### Examples
 

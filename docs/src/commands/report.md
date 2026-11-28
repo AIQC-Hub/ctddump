@@ -12,6 +12,8 @@ ctddump report summary [--report-dir report] [--out-dir output] [--format md|htm
                        [--title TEXT] [--note TEXT]... [-o dest] <stem>
 ctddump report upcast  [--report-dir report] [--format md|html] [--title TEXT]
                        [--check TSV] [-o dest] <stem[=label]>...
+ctddump report upcast-plots [--report-dir report] [--format md|html] [--title TEXT]
+                       [--per-comparison N] [-o dest] <stem=dir[=label]>...
 ```
 
 The report is written to `dest`, or to **stdout** when `dest` is omitted (so it
@@ -212,7 +214,7 @@ out, and so is any section whose files are absent.
 | Section | Source file(s) |
 |---------|----------------|
 | By product | `<stem>.summary.tsv` of each product, with a total row |
-| Settings | `sweep/L<levels>_R<rise>/<stem>.summary.tsv`: the same counts at other settings, written by `convert_data.sh sweep` |
+| Settings | `sweep/L<levels>_R<rise>_D<dbar>/<stem>.summary.tsv`: the same counts at the defaults and with one setting changed at a time, written by `convert_data.sh sweep`, with how far the split count moves |
 | Casts to check | `check.tsv` (or `--check TSV`), looked up in each product's `<stem>.profiles.tsv` |
 
 The casts-to-check file is a TSV with the columns `filename` and `profile_no`,
@@ -224,4 +226,29 @@ upcast-only record, or not handled (sorted as before).
 ```bash
 ctddump report upcast nrt_mo_mo="Mediterranean MO" nrt_mo_gl="Mediterranean GL" \
   cora_mo="Mediterranean CORA" -o summary/upcast.md
+```
+
+## `report upcast-plots`
+
+A page of the records whose outcome depends on the
+[upcast check](./concat.md#full-casts-keep-the-downcast)'s settings, to confirm
+them. It reads the measures of the settings sweep
+(`<report-dir>/convert/upcast/sweep/L<levels>_R<rise>_D<dbar>/<stem>.measures.tsv`,
+from `convert_data.sh sweep`). For every setting that changes one parameter from
+the default, it counts the records whose outcome differs from the default (with
+the transitions, such as `sorted to trimmed`), and plots a sample of them,
+`--per-comparison` (default 10) per setting, spread over products and platforms,
+with shallow Baltic records (no deeper than 20 dbar) first. Each plot is pressure
+against level index as stored, read from the product's per-file Parquet, with
+the deepest level circled and the dropped levels in red, and its caption names
+the file, record, platform, time, position and product.
+
+Each product is given as `STEM=DIR` or `STEM=DIR=LABEL`, where `DIR` holds its
+per-file Parquet. The Markdown output carries the plots as inline SVG, so it
+renders in the summary site.
+
+```bash
+ctddump report upcast-plots -o summary/upcast-plots.md \
+  nrt_mo_gl=output/convert/mo/gl="Mediterranean GL" \
+  nrt_bo_bo=output/convert/bo/bo="Baltic BO"
 ```

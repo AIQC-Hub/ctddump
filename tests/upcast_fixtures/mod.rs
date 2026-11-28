@@ -144,6 +144,11 @@ pub fn fixtures() -> (tempfile::TempDir, PathBuf) {
         "UPON",
         &[rec(10, T0, ramp(150.0, 80.0, 30)), rec(11, T0, ramp(80.0, 4.0, 40))],
     );
+    // A shallow Baltic record that steps back from ship heave: 1 to 4 dbar and
+    // back to 1.5. The 5 dbar floor keeps it from counting as a full cast.
+    let mut shallow = ramp(1.0, 4.0, 20);
+    shallow.extend(ramp(3.8, 1.5, 10));
+    write_file(&src, "BO_PR_CT_SHAL", "SHAL", &[rec(77, T0, shallow)]);
     (dir, src)
 }
 

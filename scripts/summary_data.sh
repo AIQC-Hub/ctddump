@@ -192,10 +192,21 @@ do_summary() {  # <stem>
     ${nargs[@]+"${nargs[@]}"} -o "$DEST/$s.$EXT"
 }
 
-# ---- Cross-product page --------------------------------------------------
+# ---- Cross-product pages -------------------------------------------------
 # One page on the full down-and-up casts of every selected product that has
 # upcast reports ($REPORT/convert/upcast/), with the settings sweep and the casts
-# to check (check.tsv) when present. Skipped when no product has them.
+# to check (check.tsv) when present. Skipped when no product has them. When the
+# settings sweep exists (convert_data.sh sweep), a second page plots the records
+# whose outcome changes with the setting, reading their pressures from the
+# per-file Parquet under $OUT/convert/<region>/<product>/.
+parquet_dir_for() {  # <stem> -> the stem's per-file Parquet directory
+  case "$1" in
+    nrt_*_gl) local rc="${1#nrt_}"; rc="${rc%_gl}"; echo "$OUT/convert/$rc/gl" ;;
+    nrt_*)    local rc="${1#nrt_}"; rc="${rc%%_*}"; echo "$OUT/convert/$rc/$rc" ;;
+    cora_*)   echo "$OUT/convert/${1#cora_}/cora" ;;
+  esac
+}
+
 do_upcast_page() {  # <region...>
   local -a args=()
   local r s
@@ -208,6 +219,17 @@ do_upcast_page() {  # <region...>
   mkdir -p "$DEST"; log "upcast page -> $DEST/upcast.$EXT"
   ctddump report upcast --report-dir "$REPORT" --format "$FORMAT" \
     --title "Full casts: downcasts kept, upcasts dropped" -o "$DEST/upcast.$EXT" "${args[@]}"
+
+  [[ -d "$REPORT/convert/upcast/sweep" ]] || return 0
+  local -a pargs=()
+  for r in "$@"; do
+    for s in $(stems_for "$r"); do
+      [[ -f "$REPORT/convert/upcast/$s.summary.tsv" ]] && pargs+=("$s=$(parquet_dir_for "$s")=$(title_for "$s")")
+    done
+  done
+  log "upcast plots -> $DEST/upcast-plots.$EXT"
+  ctddump report upcast-plots --report-dir "$REPORT" --format "$FORMAT" \
+    -o "$DEST/upcast-plots.$EXT" "${pargs[@]}"
 }
 
 # ---- Dispatch ------------------------------------------------------------

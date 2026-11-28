@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use walkdir::WalkDir;
 
 use crate::convert::common;
-use crate::upcast::{self, CastRow, UpcastConfig};
+use crate::upcast::{self, Found, UpcastConfig};
 
 /// Configuration for the `concat` command.
 #[derive(Debug, Clone)]
@@ -92,7 +92,7 @@ fn build_range_df(
     lo: &str,
     hi: &str,
     config: &ConcatConfig,
-) -> Result<(Option<DataFrame>, Vec<CastRow>), Box<dyn Error>> {
+) -> Result<(Option<DataFrame>, Found), Box<dyn Error>> {
     let mut acc: Option<DataFrame> = None;
     for (path, file_min, file_max) in spans {
         if file_max.as_str() < lo || file_min.as_str() > hi {
@@ -115,7 +115,7 @@ fn build_range_df(
         });
     }
 
-    let Some(frame) = acc else { return Ok((None, Vec::new())) };
+    let Some(frame) = acc else { return Ok((None, Found::default())) };
     let frame = if config.drop_na_pres { filter_valid_pres(frame.lazy()).collect()? } else { frame };
     // Rows are still in stored order here (files in path order, each file's rows
     // as written), which the upcast detection relies on.
@@ -135,7 +135,7 @@ fn build_and_write_range(
     hi: &str,
     config: &ConcatConfig,
     temp_path: &Path,
-) -> Result<Vec<CastRow>, String> {
+) -> Result<Found, String> {
     let (df, casts) = build_range_df(spans, lo, hi, config).map_err(|e| e.to_string())?;
     match df {
         None => Ok(casts),
@@ -404,7 +404,7 @@ pub fn run_concat_parquet(
         let out_file = std::fs::File::create(output_file)
             .map_err(|e| format!("Cannot create {}: {}", output_file.display(), e))?;
         let mut writer = ParquetWriter::new(out_file).set_parallel(false).batched(&schema)?;
-        let mut casts = Vec::new();
+        let mut casts = Found::default();
         for path in &files {
             let mut lf = LazyFrame::scan_parquet(path, ScanArgsParquet::default())?;
             if config.drop_na_pres {
@@ -433,7 +433,7 @@ pub fn run_concat_parquet(
         let temp_paths: Vec<PathBuf> =
             (0..ranges.len()).map(|i| temp_path_for(output_file, i)).collect();
 
-        let work = || -> Vec<Result<Vec<CastRow>, String>> {
+        let work = || -> Vec<Result<Found, String>> {
             ranges
                 .par_iter()
                 .zip(temp_paths.par_iter())
@@ -450,7 +450,7 @@ pub fn run_concat_parquet(
             .build()
             .map_err(|e| format!("Failed to build thread pool: {}", e))?
             .install(work);
-        let mut casts = Vec::new();
+        let mut casts = Found::default();
         let mut errors = Vec::new();
         for r in results {
             match r {
@@ -504,11 +504,11 @@ pub fn run_concat_parquet(
         // Every input was empty: still emit a valid, empty Parquet file.
         writer.write_batch(&empty)?;
         writer.finish()?;
-        finish_upcast_report(config, Vec::new())?;
+        finish_upcast_report(config, Found::default())?;
         return Ok(n);
     }
 
-    let mut casts = Vec::new();
+    let mut casts = Found::default();
     for (lo, hi) in &ranges {
         let (df, c) = build_range_df(&index.spans, lo, hi, config)?;
         casts.extend(c);
@@ -524,12 +524,12 @@ pub fn run_concat_parquet(
 
 /// Write the upcast reports when `config.upcast_report` is set, and log a one-line
 /// count of the casts handled.
-fn finish_upcast_report(config: &ConcatConfig, mut casts: Vec<CastRow>) -> Result<(), Box<dyn Error>> {
-    if config.upcast.mode == upcast::UpcastMode::Drop && !casts.is_empty() {
-        let dropped: u64 = casts.iter().map(|c| c.n_dropped).sum();
+fn finish_upcast_report(config: &ConcatConfig, mut casts: Found) -> Result<(), Box<dyn Error>> {
+    if config.upcast.mode == upcast::UpcastMode::Drop && !casts.casts.is_empty() {
+        let dropped: u64 = casts.casts.iter().map(|c| c.n_dropped).sum();
         eprintln!(
             "Upcasts: {} cast(s) handled, {} level(s) dropped.",
-            casts.len(),
+            casts.casts.len(),
             dropped
         );
     }
