@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# convert_data.sh — convert the CTD source NetCDF (fetched by download_data.sh)
+# convert_data.sh: convert the CTD source NetCDF (fetched by download_data.sh)
 # to Parquet (data) and YAML (metadata) with ctddump, for the Arctic, Baltic,
 # and Mediterranean seas: batch-convert, merge, export + merge headers, and
 # summarise.
@@ -13,12 +13,22 @@
 #   report      Summarise the merged Parquet/YAML outputs as TSV, and check the
 #               pressure order of the per-file Parquet (ctddump checkpres).
 #   all         process, then report.  (default)
-#   sweep       Re-run the merge's upcast detection at the defaults and with one
+#   merge       Only merge the per-file Parquet that `process` already wrote
+#               (no NetCDF conversion, no headers), with the upcast reports.
+#               Use it after updating ctddump, e.g. before `sweep`.
+#   sweep       Optional, and not part of `all`: only needed to choose the upcast
+#               thresholds. Decides the upcasts again at the defaults and with one
 #               setting changed at a time (--min-upcast-levels, --min-upcast-rise,
-#               --min-upcast-dbar) and write only its reports, to
-#               $REPORT/convert/upcast/sweep/L<levels>_R<rise>_D<dbar>/. The
-#               merged Parquet of each run is discarded. Needs the per-file
-#               Parquet from `process`. Not part of `all`.
+#               --min-upcast-dbar) and writes the upcast reports of each setting
+#               to $REPORT/convert/upcast/sweep/L<levels>_R<rise>_D<dbar>/. It
+#               reads the measures the merge of `process` wrote
+#               ($REPORT/convert/upcast/<stem>.measures.tsv, ctddump 0.38 or
+#               later) with `ctddump concat upcast-recount`, so it takes seconds.
+#               With --full-sweep it merges the per-file Parquet again for each
+#               setting instead (the merged Parquet is discarded).
+#               WARNING: a full sweep is a full merge per setting (7 per product
+#               with the default values), so it takes hours, and can take days
+#               for the large products (Mediterranean GL and CORA).
 #   help        Show this help.
 #
 # Regions:  arctic  baltic  mediterranean   (default: all three; "all" also works)
@@ -43,11 +53,13 @@
 #   --sweep-levels "N ..."  levels tried by `sweep`        (default: "3 5 10")
 #   --sweep-rises "F ..."   rises tried by `sweep`         (default: "0.3 0.5 0.8")
 #   --sweep-dbars "F ..."   floors (dbar) tried by `sweep` (default: "2 5 10")
+#   --full-sweep      `sweep` merges again for each setting instead of reading
+#                     the merge's measures. Slow: hours, or days (see above).
 #   -y, --yes         Skip the confirmation prompt and start immediately.
 #   -h, --help        Show this help.
 #
-# By default each (region, product) unit — the regional NRT, the Global (GL), and
-# the CORA product of every selected region — runs in parallel, one worker per
+# By default each (region, product) unit (the regional NRT, the Global (GL), and
+# the CORA product of every selected region) runs in parallel, one worker per
 # unit. Each ctddump call within a unit still uses -t/--threads worker threads.
 #
 # Requires: ctddump on PATH, and the source NetCDF in <src> (see download_data.sh).
@@ -63,6 +75,7 @@ OUT=output
 REPORT=report
 CHUNK_ROWS=      # empty → ctddump's built-in default (see CTDDUMP_CHUNK_ROWS)
 ASSUME_YES=0
+FULL_SWEEP=0    # 1 -> sweep re-merges for each setting (--full-sweep)
 PARALLEL=unit   # unit | region | none
 TIMING=0        # 1 → wrap each ctddump step in GNU time (--time)
 TIME_LOG=       # non-empty → write timing lines here, not to stderr (--time-log)
@@ -99,6 +112,7 @@ while [[ $# -gt 0 ]]; do
     --sweep-dbars) SWEEP_DBARS="${2:?--sweep-dbars requires a value}"; shift 2 ;;
     --sweep-dbars=*) SWEEP_DBARS="${1#*=}"; shift ;;
     -y|--yes)     ASSUME_YES=1; shift ;;
+    --full-sweep) FULL_SWEEP=1; shift ;;
     -h|--help)    usage; exit 0 ;;
     --)           shift; ARGS+=("$@"); break ;;
     -*)           echo "Unknown option: $1" >&2; usage; exit 1 ;;
@@ -226,6 +240,19 @@ show_config() {  # <cmd> <region...>
     echo "  chunk   : ${CHUNK_ROWS:-default}"
     echo "  mode    : $mode"
     echo "  timing  : $timing_desc"
+    if [[ "$cmd" == sweep ]]; then
+      local nset; nset=$(sweep_settings | wc -l)
+      if [[ "$FULL_SWEEP" == 1 ]]; then
+        echo "  sweep   : full, $nset settings per product, up to $(( nset * nunits )) merges (units without data are skipped)"
+        echo ""
+        echo "WARNING: a full sweep is slow. Each setting is a full merge of the product,"
+        echo "so this takes about $nset times as long as the merge in \`process\`: hours,"
+        echo "and possibly days for the large products (Mediterranean GL and CORA)."
+        echo "Without --full-sweep, sweep reads the merge's measures and takes seconds."
+      else
+        echo "  sweep   : from the merge's measures, $nset settings per product (seconds)"
+      fi
+    fi
     echo "Run with -h/--help to see all options."
   } >&2
 }
@@ -375,11 +402,26 @@ report_unit() {  # <region> <product: regional|gl|cora>
   report_checkpres "$P/$rc/$sub"    "$RC/checkpres/$stem"
 }
 
+merge_unit() {  # <region> <product: regional|gl|cora> -- merge only, from existing per-file Parquet
+  local r="$1" prod="$2" rc _nrtdir _corasub
+  read -r rc _nrtdir _corasub <<<"$(region_meta "$r")"
+  local P="$OUT/convert" sub out
+  case "$prod" in
+    regional) sub="$rc"; out="$P/nrt_${rc}_${rc}.parquet" ;;
+    gl)       sub=gl;    out="$P/nrt_${rc}_gl.parquet" ;;
+    cora)     sub=cora;  out="$P/cora_${rc}.parquet" ;;
+  esac
+  [[ -d "$P/$rc/$sub" ]] || { log "skip merge (missing $P/$rc/$sub)"; return 0; }
+  merge "$P/$rc/$sub" "$out"
+}
+
 # ---- Upcast settings sweep (sweep command) --------------------------------
-# Merge the unit's per-file Parquet again at the defaults and with one setting
-# changed at a time, keeping only the upcast reports; the merged Parquet goes to
-# a temp file beside the real one and is removed. report upcast and report
-# upcast-plots pick the results up from $REPORT/convert/upcast/sweep/.
+# Decide the unit's upcasts again at the defaults and with one setting changed
+# at a time, from the measures its merge wrote (ctddump concat upcast-recount).
+# With --full-sweep, merge the per-file Parquet again for each setting instead,
+# keeping only the upcast reports; the merged Parquet goes to a temp file beside
+# the real one and is removed. Both write the same reports. report upcast and
+# report upcast-plots pick them up from $REPORT/convert/upcast/sweep/.
 sweep_settings() {  # -> "levels rise dbar" lines: the defaults, then one change each
   local L="$SWEEP_DEFAULT_LEVELS" R="$SWEEP_DEFAULT_RISE" D="$SWEEP_DEFAULT_DBAR" v
   echo "$L $R $D"
@@ -397,16 +439,31 @@ sweep_unit() {  # <region> <product: regional|gl|cora>
     gl)       stem="nrt_${rc}_gl";    sub=gl ;;
     cora)     stem="cora_${rc}";      sub=cora ;;
   esac
-  [[ -d "$P/$rc/$sub" ]] || { log "skip sweep $stem (missing $P/$rc/$sub)"; return 0; }
+  local measures="$REPORT/convert/upcast/$stem.measures.tsv"
+  if [[ "$FULL_SWEEP" != 1 ]]; then
+    if [[ ! -f "$measures" ]]; then
+      [[ -d "$P/$rc/$sub" ]] || { log "skip sweep $stem (no $measures, no $P/$rc/$sub)"; return 0; }
+      log "sweep $stem: $measures not found; run \`merge\` first (or pass --full-sweep)"
+      return 1
+    fi
+  else
+    [[ -d "$P/$rc/$sub" ]] || { log "skip sweep $stem (missing $P/$rc/$sub)"; return 0; }
+  fi
   local tmp="$P/.sweep-$stem.parquet" l f d pre
   while read -r l f d; do
     pre="$REPORT/convert/upcast/sweep/L${l}_R${f}_D${d}/$stem"
     mkdir -p "$(dirname "$pre")"
     log "sweep $stem: levels $l, rise $f, floor $d dbar"
-    measure "sweep $stem L$l R$f D$d" ctddump concat convert --threads "$THREADS" \
-      --min-upcast-levels "$l" --min-upcast-rise "$f" --min-upcast-dbar "$d" \
-      --upcast-report "$pre" "$P/$rc/$sub" "$tmp"
-    rm -f "$tmp"
+    if [[ "$FULL_SWEEP" == 1 ]]; then
+      measure "sweep $stem L$l R$f D$d" ctddump concat convert --threads "$THREADS" \
+        --min-upcast-levels "$l" --min-upcast-rise "$f" --min-upcast-dbar "$d" \
+        --upcast-report "$pre" "$P/$rc/$sub" "$tmp"
+      rm -f "$tmp"
+    else
+      ctddump concat upcast-recount \
+        --min-upcast-levels "$l" --min-upcast-rise "$f" --min-upcast-dbar "$d" \
+        "$measures" "$pre" || return 1
+    fi
   done < <(sweep_settings)
 }
 
@@ -426,6 +483,7 @@ run_unit() {  # <cmd> <region> <product>
     report)  report_unit "$r" "$p" ;;
     all)     process_unit "$r" "$p"; report_unit "$r" "$p" ;;
     sweep)   sweep_unit "$r" "$p" ;;
+    merge)   merge_unit "$r" "$p" ;;
   esac
 }
 
@@ -492,7 +550,7 @@ main() {
 
   case "$cmd" in
     -h|--help|help) usage; return 0 ;;
-    process|report|all|sweep) ;;
+    process|report|all|merge|sweep) ;;
     *) echo "Unknown command: $cmd" >&2; usage; return 1 ;;
   esac
 

@@ -5,10 +5,14 @@ Merge many files from a directory tree into a **single** file.
 ```
 ctddump concat convert [OPTIONS] <src_dir> <output_file>
 ctddump concat header  [OPTIONS] <src_dir> <output_file>
+ctddump concat upcast-recount [OPTIONS] <measures_tsv> <prefix>
 ```
 
 - `concat convert` merges **Parquet** data files.
 - `concat header` merges **YAML** metadata files.
+- `concat upcast-recount` decides the full casts again at other settings from
+  a merge's measures TSV, without merging again (see
+  [below](#concat-upcast-recount)).
 
 ## `concat convert`
 
@@ -100,7 +104,7 @@ With `--upcast-report <PREFIX>` the merge writes four TSVs:
 | `<PREFIX>.summary.tsv` | One row: the settings, casts in one record, casts split over records, groups with upcast records only, upcast records and levels dropped, platforms and files. |
 | `<PREFIX>.profiles.tsv` | One row per cast handled: `filename`, `platform_code`, `profile_no` (every record of the cast, comma-separated), `profile_no_dropped`, `profile_timestamp`, `longitude`, `latitude`, `case` (`one_record`, `split_records` or `up_only`), `n_kept`, `n_dropped`, `pres_min_kept`, `pres_max_kept`, `pres_deepest`, and the upcast record's `rise_dbar` and `rise_share` (the trimmed record of a full cast, or the up record that rises most). |
 | `<PREFIX>.platforms.tsv` | The same counts by platform, with the first and last date. |
-| `<PREFIX>.measures.tsv` | One row per record the check looked at, including those it left alone: every record with levels after its deepest, and every record of a group with an upcast record. Columns: `filename`, `platform_code`, `profile_no`, `profile_timestamp`, `longitude`, `latitude`, `n_obs` (rows), `n_pres` (levels with a pressure), `pres_first`, `pres_last`, `pres_min`, `pres_max`, `deepest_index` (0-based, into the levels with a pressure), `n_after`, `descent_dbar`, `descent_share`, `rise_dbar`, `rise_share`, `class` (`full`, `down`, `up` or `neither`) and `outcome` (`trimmed`, `dropped`, `kept_down`, `kept_up_only` or `sorted`). With these, the thresholds can be set in the gaps of the distributions. |
+| `<PREFIX>.measures.tsv` | One row per record the check looked at, including those it left alone: every record of a group in which some record has levels after its deepest (no other group can be handled, at any setting). Columns: `filename`, `platform_code`, `profile_no`, `profile_timestamp`, `longitude`, `latitude`, `n_obs` (rows), `n_pres` (levels with a pressure), `pres_first`, `pres_last`, `pres_min`, `pres_max`, `deepest_index` (0-based, into the levels with a pressure), `n_after`, `descent_dbar`, `descent_share`, `rise_dbar`, `rise_share`, `class` (`full`, `down`, `up` or `neither`) `outcome` (`trimmed`, `dropped`, `kept_down`, `kept_up_only` or `sorted`), then `pres_min_before` and `pres_min_after` (the shallowest level before and after the deepest, empty when there is none) and `n_rows_after` (stored rows after the deepest, the rows a trim drops). With these, the thresholds can be set in the gaps of the distributions, and `concat upcast-recount` can decide the records again at other settings. |
 
 ### Examples
 
@@ -128,6 +132,38 @@ ctddump concat convert --upcast-report report/upcast/merged ./parquet merged.par
 
 # Keep both passes of full casts (ctddump 0.37.2 behaviour)
 ctddump concat convert --upcast keep ./parquet merged.parquet
+```
+
+## `concat upcast-recount`
+
+Reads the `<PREFIX>.measures.tsv` of one merge and writes the four upcast
+reports that `concat convert --upcast-report` would write at other settings,
+without merging again. The measures do not depend on the settings, and the
+TSV holds every record of every group that could be handled at some setting,
+so the reports are the same, byte for byte, as a full merge at those settings
+would write. A recount takes seconds where a merge can take hours, which makes
+it the way to compare settings (`convert_data.sh sweep` uses it).
+
+```bash
+ctddump concat upcast-recount [OPTIONS] <measures_tsv> <prefix>
+```
+
+| Option | Description |
+|--------|-------------|
+| `--min-upcast-levels <N>` | As for `concat convert` (default `5`). |
+| `--min-upcast-rise <FRACTION>` | As for `concat convert` (default `0.5`). |
+| `--min-upcast-dbar <DBAR>` | As for `concat convert` (default `5`). |
+
+The measures must come from `concat convert --upcast-report` of ctddump 0.38 or
+later, which writes the `pres_min_before`, `pres_min_after` and `n_rows_after`
+columns; an older file is refused with a message saying so. The other merge
+options (`--keep-na-pres`, `--pattern` and so on) are those of the merge that
+wrote the measures.
+
+```bash
+# The merge's reports at 3 levels per pass instead of 5
+ctddump concat upcast-recount --min-upcast-levels 3 \
+  report/upcast/merged.measures.tsv report/upcast/sweep/L3/merged
 ```
 
 ## `concat header`

@@ -36,10 +36,13 @@
 //! records and no down record keeps them (they are the only copy) and is counted
 //! as `up_only`. Everything else is untouched.
 //!
-//! Every record the step looks at (every record with levels after its deepest,
-//! and every record of a group with an up record) gets a [`MeasureRow`] with the
-//! measures above, its class and its outcome, so the thresholds can be checked
-//! against the distributions (`<prefix>.measures.tsv`).
+//! Every record the step looks at (every record of a group in which some record
+//! has levels after its deepest; no other group can be handled, at any setting)
+//! gets a [`MeasureRow`] with the measures above, its class and its outcome, so
+//! the thresholds can be checked against the distributions
+//! (`<prefix>.measures.tsv`). The measures do not depend on the settings, so
+//! [`recount`] decides the same records again at other settings from that TSV
+//! alone, without merging again.
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
@@ -129,6 +132,9 @@ pub struct Measures {
     pub descent: f64,
     /// `max` minus the shallowest level after `k` (0 when there is none), dbar.
     pub rise: f64,
+    /// The shallowest level before `k`, and after it (`None` when there is none).
+    pub min_before: Option<f32>,
+    pub min_after: Option<f32>,
     pub shape: Shape,
 }
 
@@ -155,6 +161,37 @@ impl Measures {
     }
 }
 
+/// Build the measures from the values the measures TSV keeps (no shape yet).
+/// The descent and rise are computed from the shallowest levels exactly as
+/// [`measure`] computes them, so a record read back from the TSV classifies the
+/// same way as from its pressures.
+#[allow(clippy::too_many_arguments)]
+pub fn measures_from(
+    n: usize,
+    k: usize,
+    first: f32,
+    last: f32,
+    min: f32,
+    max: f32,
+    min_before: Option<f32>,
+    min_after: Option<f32>,
+) -> Measures {
+    Measures {
+        n,
+        k,
+        n_after: n.saturating_sub(k + 1),
+        first,
+        last,
+        min,
+        max,
+        descent: min_before.map_or(0.0, |b| max as f64 - b as f64),
+        rise: min_after.map_or(0.0, |a| max as f64 - a as f64),
+        min_before,
+        min_after,
+        shape: Shape::Other,
+    }
+}
+
 /// Measure and classify a record from its finite pressures in stored order.
 /// `None` for a record without any.
 pub fn measure(pres: &[f32], cfg: &UpcastConfig) -> Option<Measures> {
@@ -170,33 +207,29 @@ pub fn measure(pres: &[f32], cfg: &UpcastConfig) -> Option<Measures> {
         }
         pmin = pmin.min(v);
     }
-    let shallowest = |s: &[f32]| s.iter().copied().fold(f32::INFINITY, f32::min);
-    let descent = if k > 0 { pmax as f64 - shallowest(&pres[..k]) as f64 } else { 0.0 };
-    let rise = if k + 1 < n { pmax as f64 - shallowest(&pres[k + 1..]) as f64 } else { 0.0 };
-    let mut m = Measures {
-        n,
-        k,
-        n_after: n - 1 - k,
-        first: pres[0],
-        last: pres[n - 1],
-        min: pmin,
-        max: pmax,
-        descent,
-        rise,
-        shape: Shape::Other,
-    };
+    let shallowest = |s: &[f32]| s.iter().copied().reduce(f32::min);
+    let mut m = measures_from(n, k, pres[0], pres[n - 1], pmin, pmax, shallowest(&pres[..k]), shallowest(&pres[k + 1..]));
+    set_shape(&mut m, cfg);
+    Some(m)
+}
+
+/// Classify a record from its measures at the given settings.
+pub fn set_shape(m: &mut Measures, cfg: &UpcastConfig) {
+    m.shape = Shape::Other;
     let span = m.span();
     if span <= 0.0 {
-        return Some(m);
+        return;
     }
     let need = (cfg.min_rise * span).max(cfg.min_dbar);
-    let tail_up = m.n_after >= cfg.min_levels && rise >= need;
-    let head_down = k >= cfg.min_levels && descent >= need;
+    // A pass has at least one level, whatever min_levels says.
+    let levels = cfg.min_levels.max(1);
+    let tail_up = m.n_after >= levels && m.rise >= need;
+    let head_down = m.k >= levels && m.descent >= need;
     m.shape = if head_down && tail_up {
-        Shape::FullCast { k }
+        Shape::FullCast { k: m.k }
     } else {
-        let down = !tail_up && pres[0] < pmax;
-        let up = !head_down && pres[n - 1] < pmax;
+        let down = !tail_up && m.first < m.max;
+        let up = !head_down && m.last < m.max;
         match (down, up) {
             (true, false) => Shape::Down,
             (false, true) => Shape::Up,
@@ -205,7 +238,6 @@ pub fn measure(pres: &[f32], cfg: &UpcastConfig) -> Option<Measures> {
             _ => Shape::Other,
         }
     };
-    Some(m)
 }
 
 /// Classify a record from its finite pressures in stored order.
@@ -298,6 +330,8 @@ pub struct MeasureRow {
     pub lat: f64,
     /// Stored rows of the record (after the missing-pressure filter, when on).
     pub n_obs: usize,
+    /// Stored rows after the deepest level: the rows a trim drops.
+    pub n_rows_after: usize,
     pub m: Measures,
     pub outcome: Outcome,
 }
@@ -320,6 +354,153 @@ impl Found {
 struct Record {
     profile_no: u32,
     rows: Vec<usize>,
+}
+
+/// One record of a group, as the decision sees it.
+#[derive(Debug, Clone)]
+pub struct RecInfo {
+    pub profile_no: u32,
+    /// Stored rows of the record.
+    pub n_obs: usize,
+    /// Stored rows after the deepest level (0 without a finite pressure).
+    pub n_rows_after: usize,
+    /// `None` for a record without a finite pressure.
+    pub m: Option<Measures>,
+}
+
+/// The group key shared by the records `concat` would join, kept apart by file.
+#[derive(Debug, Clone)]
+pub struct GroupMeta {
+    pub filename: String,
+    pub platform_code: String,
+    pub ts_ms: Option<i64>,
+    pub lon: f64,
+    pub lat: f64,
+}
+
+/// Classify the records of one group at `cfg` (setting each one's shape) and
+/// decide what happens to each. A trimmed full cast counts as down.
+pub fn decide(recs: &mut [RecInfo], cfg: &UpcastConfig) -> (Vec<Outcome>, Option<CastCase>) {
+    let mut outcomes = vec![Outcome::Sorted; recs.len()];
+    let mut shapes = Vec::with_capacity(recs.len());
+    let mut trimmed = false;
+    for (j, r) in recs.iter_mut().enumerate() {
+        let shape = match r.m.as_mut() {
+            Some(m) => {
+                set_shape(m, cfg);
+                m.shape
+            }
+            None => Shape::Other,
+        };
+        if let Shape::FullCast { .. } = shape {
+            trimmed = true;
+            outcomes[j] = Outcome::Trimmed;
+            shapes.push(Shape::Down);
+        } else {
+            shapes.push(shape);
+        }
+    }
+    let n_down = shapes.iter().filter(|s| **s == Shape::Down).count();
+    let n_up = shapes.iter().filter(|s| **s == Shape::Up).count();
+    let case = if n_down > 0 && n_up > 0 {
+        for (j, s) in shapes.iter().enumerate() {
+            if *s == Shape::Up {
+                outcomes[j] = Outcome::Dropped;
+            } else if *s == Shape::Down && outcomes[j] == Outcome::Sorted {
+                outcomes[j] = Outcome::KeptDown;
+            }
+        }
+        Some(CastCase::SplitRecords)
+    } else if trimmed {
+        Some(CastCase::OneRecord)
+    } else if n_up > 0 {
+        for (j, s) in shapes.iter().enumerate() {
+            if *s == Shape::Up {
+                outcomes[j] = Outcome::KeptUpOnly;
+            }
+        }
+        Some(CastCase::UpOnly)
+    } else {
+        None
+    };
+    (outcomes, case)
+}
+
+/// Add one decided group to `found`: a [`MeasureRow`] per record when any record
+/// has levels after its deepest (a group where none has can never be handled, at
+/// any setting), and a [`CastRow`] when the group was handled.
+pub fn report_group(meta: &GroupMeta, recs: &[RecInfo], outcomes: &[Outcome], case: Option<CastCase>, found: &mut Found) {
+    if recs.iter().any(|r| r.m.is_some_and(|m| m.n_after > 0)) {
+        for (r, o) in recs.iter().zip(outcomes) {
+            let Some(m) = r.m else { continue };
+            found.measures.push(MeasureRow {
+                filename: meta.filename.clone(),
+                platform_code: meta.platform_code.clone(),
+                profile_no: r.profile_no,
+                ts_ms: meta.ts_ms,
+                lon: meta.lon,
+                lat: meta.lat,
+                n_obs: r.n_obs,
+                n_rows_after: r.n_rows_after,
+                m,
+                outcome: *o,
+            });
+        }
+    }
+    let Some(case) = case else { return };
+    let (mut n_kept, mut n_dropped, mut pmin, mut pmax) = (0u64, 0u64, f32::INFINITY, f32::NEG_INFINITY);
+    let mut dropped_profile_nos = Vec::new();
+    for (r, o) in recs.iter().zip(outcomes) {
+        match o {
+            Outcome::Dropped => {
+                n_dropped += r.n_obs as u64;
+                dropped_profile_nos.push(r.profile_no);
+            }
+            Outcome::Trimmed => {
+                n_dropped += r.n_rows_after as u64;
+                n_kept += (r.n_obs - r.n_rows_after) as u64;
+                if let Some(m) = r.m {
+                    pmin = pmin.min(m.min_before.map_or(m.max, |b| b.min(m.max)));
+                    pmax = pmax.max(m.max);
+                }
+            }
+            _ => {
+                n_kept += r.n_obs as u64;
+                if let Some(m) = r.m {
+                    pmin = pmin.min(m.min);
+                    pmax = pmax.max(m.max);
+                }
+            }
+        }
+    }
+    // The upcast record: the trimmed record(s) of a full cast, or the up
+    // records; the one that rises most.
+    let upcast = recs
+        .iter()
+        .zip(outcomes)
+        .filter(|(_, o)| matches!(o, Outcome::Trimmed | Outcome::Dropped | Outcome::KeptUpOnly))
+        .filter_map(|(r, _)| r.m)
+        .max_by(|a, b| a.rise.partial_cmp(&b.rise).unwrap_or(std::cmp::Ordering::Equal));
+    let mut profile_nos: Vec<u32> = recs.iter().map(|r| r.profile_no).collect();
+    profile_nos.sort_unstable();
+    dropped_profile_nos.sort_unstable();
+    found.casts.push(CastRow {
+        filename: meta.filename.clone(),
+        platform_code: meta.platform_code.clone(),
+        profile_nos,
+        dropped_profile_nos,
+        ts_ms: meta.ts_ms,
+        lon: meta.lon,
+        lat: meta.lat,
+        case,
+        n_kept,
+        n_dropped,
+        pres_min: pmin,
+        pres_max: pmax,
+        pres_deepest: recs.iter().filter_map(|r| r.m.map(|m| m.max)).fold(f32::NEG_INFINITY, f32::max),
+        rise_dbar: upcast.map_or(f64::NAN, |m| m.rise),
+        rise_share: upcast.map_or(f64::NAN, |m| m.rise_share()),
+    });
 }
 
 /// Detect full casts in `df` (one or more whole platforms, rows in stored order)
@@ -383,13 +564,10 @@ pub fn apply(df: DataFrame, cfg: &UpcastConfig) -> Result<(DataFrame, Found), Bo
     let mut keep = vec![true; h];
     let mut found = Found::default();
     for ((f, p, t, lo, la), records) in &groups {
-        // Measure each record; trim full casts. A trimmed full cast counts as down.
-        let mut ms: Vec<Option<Measures>> = Vec::with_capacity(records.len());
-        let mut shapes = Vec::with_capacity(records.len());
-        let mut outcomes = vec![Outcome::Sorted; records.len()];
-        let mut trimmed = false;
-        let mut n_dropped = 0u64;
-        for (j, rec) in records.iter().enumerate() {
+        // Measure each record; `cut` is the row of its deepest level.
+        let mut recs = Vec::with_capacity(records.len());
+        let mut cuts = Vec::with_capacity(records.len());
+        for rec in records {
             let finite: Vec<(usize, f32)> = rec
                 .rows
                 .iter()
@@ -397,111 +575,29 @@ pub fn apply(df: DataFrame, cfg: &UpcastConfig) -> Result<(DataFrame, Found), Bo
                 .collect();
             let vals: Vec<f32> = finite.iter().map(|&(_, v)| v).collect();
             let m = measure(&vals, cfg);
-            let shape = m.map_or(Shape::Other, |m| m.shape);
-            if let Shape::FullCast { k } = shape {
-                // Drop every stored row after the deepest level (missing
-                // pressures there too, when they were kept).
-                let cut = finite[k].0;
-                for &r in rec.rows.iter().filter(|&&r| r > cut) {
-                    keep[r] = false;
-                    n_dropped += 1;
-                }
-                trimmed = true;
-                outcomes[j] = Outcome::Trimmed;
-                shapes.push(Shape::Down);
-            } else {
-                shapes.push(shape);
-            }
-            ms.push(m);
+            let cut = m.map(|m| finite[m.k].0);
+            // Every stored row after the deepest level (missing pressures there
+            // too, when they were kept).
+            let n_rows_after = cut.map_or(0, |c| rec.rows.iter().filter(|&&r| r > c).count());
+            recs.push(RecInfo { profile_no: rec.profile_no, n_obs: rec.rows.len(), n_rows_after, m });
+            cuts.push(cut);
         }
-        let n_down = shapes.iter().filter(|s| **s == Shape::Down).count();
-        let n_up = shapes.iter().filter(|s| **s == Shape::Up).count();
-        let mut dropped_profile_nos = Vec::new();
-        let case = if n_down > 0 && n_up > 0 {
-            for (j, (rec, s)) in records.iter().zip(&shapes).enumerate() {
-                if *s == Shape::Up {
-                    for &r in &rec.rows {
-                        keep[r] = false;
-                    }
-                    n_dropped += rec.rows.len() as u64;
-                    dropped_profile_nos.push(rec.profile_no);
-                    outcomes[j] = Outcome::Dropped;
-                } else if *s == Shape::Down && outcomes[j] == Outcome::Sorted {
-                    outcomes[j] = Outcome::KeptDown;
-                }
-            }
-            Some(CastCase::SplitRecords)
-        } else if trimmed {
-            Some(CastCase::OneRecord)
-        } else if n_up > 0 {
-            for (j, s) in shapes.iter().enumerate() {
-                if *s == Shape::Up {
-                    outcomes[j] = Outcome::KeptUpOnly;
-                }
-            }
-            Some(CastCase::UpOnly)
-        } else {
-            None
-        };
-
-        // The records looked at: levels after the deepest, or a group with an
-        // up record.
-        let lon_v = f64::from_bits(*lo);
-        let lat_v = f64::from_bits(*la);
-        for (j, rec) in records.iter().enumerate() {
-            let Some(m) = ms[j] else { continue };
-            if m.n_after == 0 && n_up == 0 {
-                continue;
-            }
-            found.measures.push(MeasureRow {
-                filename: f.clone(),
-                platform_code: p.clone(),
-                profile_no: rec.profile_no,
-                ts_ms: *t,
-                lon: lon_v,
-                lat: lat_v,
-                n_obs: rec.rows.len(),
-                m,
-                outcome: outcomes[j],
-            });
-        }
-
-        let Some(case) = case else { continue };
-        let (mut n_kept, mut pmin, mut pmax) = (0u64, f32::INFINITY, f32::NEG_INFINITY);
-        for rec in records {
-            for &r in rec.rows.iter().filter(|&&r| keep[r]) {
-                n_kept += 1;
-                if let Some(v) = pres.get(r).filter(|v| v.is_finite()) {
-                    pmin = pmin.min(v);
-                    pmax = pmax.max(v);
-                }
+        let (outcomes, case) = decide(&mut recs, cfg);
+        for ((rec, o), cut) in records.iter().zip(&outcomes).zip(&cuts) {
+            match (o, cut) {
+                (Outcome::Trimmed, Some(c)) => rec.rows.iter().filter(|&&r| r > *c).for_each(|&r| keep[r] = false),
+                (Outcome::Dropped, _) => rec.rows.iter().for_each(|&r| keep[r] = false),
+                _ => {}
             }
         }
-        // The upcast record: the trimmed record(s) of a full cast, or the up
-        // records; the one that rises most.
-        let upcast = ms
-            .iter()
-            .zip(&outcomes)
-            .filter(|(_, o)| matches!(o, Outcome::Trimmed | Outcome::Dropped | Outcome::KeptUpOnly))
-            .filter_map(|(m, _)| *m)
-            .max_by(|a, b| a.rise.partial_cmp(&b.rise).unwrap_or(std::cmp::Ordering::Equal));
-        found.casts.push(CastRow {
+        let meta = GroupMeta {
             filename: f.clone(),
             platform_code: p.clone(),
-            profile_nos: records.iter().map(|r| r.profile_no).collect(),
-            dropped_profile_nos,
             ts_ms: *t,
-            lon: lon_v,
-            lat: lat_v,
-            case,
-            n_kept,
-            n_dropped,
-            pres_min: pmin,
-            pres_max: pmax,
-            pres_deepest: ms.iter().filter_map(|m| m.map(|m| m.max)).fold(f32::NEG_INFINITY, f32::max),
-            rise_dbar: upcast.map_or(f64::NAN, |m| m.rise),
-            rise_share: upcast.map_or(f64::NAN, |m| m.rise_share()),
-        });
+            lon: f64::from_bits(*lo),
+            lat: f64::from_bits(*la),
+        };
+        report_group(&meta, &recs, &outcomes, case, &mut found);
     }
 
     if keep.iter().all(|&k| k) {
@@ -509,6 +605,112 @@ pub fn apply(df: DataFrame, cfg: &UpcastConfig) -> Result<(DataFrame, Found), Bo
     }
     let mask = BooleanChunked::from_slice("keep".into(), &keep);
     Ok((df.filter(&mask)?, found))
+}
+
+/// The columns [`recount`] needs from a measures TSV.
+const RECOUNT_COLUMNS: [&str; 17] = [
+    "filename", "platform_code", "profile_no", "profile_timestamp", "longitude", "latitude", "n_obs", "n_pres",
+    "pres_first", "pres_last", "pres_min", "pres_max", "deepest_index", "n_after", "pres_min_before",
+    "pres_min_after", "n_rows_after",
+];
+
+/// Decide the records of a measures TSV (`<prefix>.measures.tsv`, written by
+/// `concat convert --upcast-report`) again at `cfg`, without merging again.
+///
+/// The measures do not depend on the settings, and the TSV holds every record
+/// of every group that could be handled at some setting, so the result is the
+/// same as a merge at `cfg` would report. Only the settings change: the TSV
+/// must come from a merge with `--upcast drop`.
+pub fn recount(measures_tsv: &Path, cfg: &UpcastConfig) -> Result<Found, Box<dyn Error>> {
+    let text = std::fs::read_to_string(measures_tsv)
+        .map_err(|e| format!("Cannot read {}: {}", measures_tsv.display(), e))?;
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
+    let mut idx = [0usize; RECOUNT_COLUMNS.len()];
+    for (slot, name) in idx.iter_mut().zip(RECOUNT_COLUMNS) {
+        *slot = header.iter().position(|h| *h == name).ok_or_else(|| {
+            format!(
+                "{} has no `{}` column: it was written by an older ctddump. Run concat convert \
+                 --upcast-report again with this version to write measures that can be recounted.",
+                measures_tsv.display(),
+                name
+            )
+        })?;
+    }
+    let bad = |line: usize, col: &str, v: &str| format!("{}:{}: bad {} `{}`", measures_tsv.display(), line, col, v);
+
+    type GroupKey = (String, String, String, u64, u64);
+    let mut groups: Vec<(GroupMeta, Vec<RecInfo>)> = Vec::new();
+    let mut index: HashMap<GroupKey, usize> = HashMap::new();
+    for (i, line) in lines.enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let ln = i + 2;
+        let fields: Vec<&str> = line.split('\t').collect();
+        let get = |c: usize| -> Result<&str, String> {
+            fields.get(idx[c]).copied().ok_or_else(|| format!("{}:{}: too few fields", measures_tsv.display(), ln))
+        };
+        fn num<T: std::str::FromStr>(v: &str) -> Option<T> {
+            v.parse().ok()
+        }
+        let opt_f32 = |c: usize| -> Result<Option<f32>, String> {
+            let v = get(c)?;
+            if v.is_empty() { Ok(None) } else { num(v).map(Some).ok_or_else(|| bad(ln, RECOUNT_COLUMNS[c], v)) }
+        };
+        let req = |c: usize| -> Result<&str, String> { get(c) };
+        macro_rules! parse {
+            ($c:expr, $t:ty) => {{
+                let v = req($c)?;
+                num::<$t>(v).ok_or_else(|| bad(ln, RECOUNT_COLUMNS[$c], v))?
+            }};
+        }
+        let ts_txt = req(3)?;
+        let lon: f64 = parse!(4, f64);
+        let lat: f64 = parse!(5, f64);
+        let key: GroupKey = (req(0)?.to_string(), req(1)?.to_string(), ts_txt.to_string(), lon.to_bits(), lat.to_bits());
+        let g = match index.get(&key) {
+            Some(&g) => g,
+            None => {
+                let ts_ms = if ts_txt.is_empty() {
+                    None
+                } else {
+                    Some(
+                        chrono::NaiveDateTime::parse_from_str(ts_txt, "%Y-%m-%d %H:%M:%S%.f")
+                            .map_err(|_| bad(ln, "profile_timestamp", ts_txt))?
+                            .and_utc()
+                            .timestamp_millis(),
+                    )
+                };
+                let meta = GroupMeta { filename: key.0.clone(), platform_code: key.1.clone(), ts_ms, lon, lat };
+                groups.push((meta, Vec::new()));
+                index.insert(key, groups.len() - 1);
+                groups.len() - 1
+            }
+        };
+        let m = measures_from(
+            parse!(7, usize),
+            parse!(12, usize),
+            parse!(8, f32),
+            parse!(9, f32),
+            parse!(10, f32),
+            parse!(11, f32),
+            opt_f32(14)?,
+            opt_f32(15)?,
+        );
+        groups[g].1.push(RecInfo {
+            profile_no: parse!(2, u32),
+            n_obs: parse!(6, usize),
+            n_rows_after: parse!(16, usize),
+            m: Some(m),
+        });
+    }
+    let mut found = Found::default();
+    for (meta, recs) in &mut groups {
+        let (outcomes, case) = decide(recs, cfg);
+        report_group(meta, recs, &outcomes, case, &mut found);
+    }
+    Ok(found)
 }
 
 // ── Reports ──────────────────────────────────────────────────────────────────
@@ -610,13 +812,13 @@ pub fn write_reports(prefix: &Path, cfg: &UpcastConfig, found: &mut Found) -> Re
         f,
         "filename\tplatform_code\tprofile_no\tprofile_timestamp\tlongitude\tlatitude\tn_obs\tn_pres\t\
          pres_first\tpres_last\tpres_min\tpres_max\tdeepest_index\tn_after\tdescent_dbar\tdescent_share\t\
-         rise_dbar\trise_share\tclass\toutcome"
+         rise_dbar\trise_share\tclass\toutcome\tpres_min_before\tpres_min_after\tn_rows_after"
     )?;
     for r in ms.iter() {
         let m = &r.m;
         writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.filename,
             r.platform_code,
             r.profile_no,
@@ -637,6 +839,9 @@ pub fn write_reports(prefix: &Path, cfg: &UpcastConfig, found: &mut Found) -> Re
             fmt_f(m.rise_share()),
             m.class(),
             r.outcome.as_str(),
+            m.min_before.map(|v| v.to_string()).unwrap_or_default(),
+            m.min_after.map(|v| v.to_string()).unwrap_or_default(),
+            r.n_rows_after,
         )?;
     }
     f.flush()?;

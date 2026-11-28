@@ -407,6 +407,26 @@ pub enum ConcatSubcommand {
         #[arg(long, value_name = "PREFIX")]
         upcast_report: Option<PathBuf>,
     },
+    /// Decide the upcasts again at other settings from a merge's measures TSV,
+    /// without merging again: writes the same four upcast reports that
+    /// `convert --upcast-report` would write at those settings, in seconds
+    #[command(name = "upcast-recount")]
+    UpcastRecount {
+        /// The merge's <PREFIX>.measures.tsv (from `convert --upcast-report`)
+        measures: PathBuf,
+        /// Write <PREFIX>.summary.tsv, .profiles.tsv, .platforms.tsv and .measures.tsv
+        prefix: PathBuf,
+        /// Fewest levels a pass needs to count as a downcast or an upcast
+        #[arg(long, value_name = "N", default_value_t = crate::upcast::DEFAULT_MIN_LEVELS)]
+        min_upcast_levels: usize,
+        /// Smallest rise of an upcast (and descent of a downcast), as a fraction of
+        /// the record's pressure span
+        #[arg(long, value_name = "FRACTION", default_value_t = crate::upcast::DEFAULT_MIN_RISE)]
+        min_upcast_rise: f64,
+        /// Smallest rise of an upcast (and descent of a downcast), in dbar
+        #[arg(long, value_name = "DBAR", default_value_t = crate::upcast::DEFAULT_MIN_DBAR)]
+        min_upcast_dbar: f64,
+    },
     /// Merge header YAML files into a single YAML file
     #[command(name = "header")]
     Header {

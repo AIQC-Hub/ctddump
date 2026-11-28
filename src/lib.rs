@@ -273,18 +273,23 @@ fn dispatch_header(format: HeaderFormat) -> Result<Config, Box<dyn Error>> {
     }
 }
 
+fn check_upcast_settings(min_upcast_rise: f64, min_upcast_dbar: f64) -> Result<(), Box<dyn Error>> {
+    if !(0.0..=1.0).contains(&min_upcast_rise) {
+        return Err(format!("--min-upcast-rise must be between 0 and 1, got {}", min_upcast_rise).into());
+    }
+    if min_upcast_dbar.is_nan() || min_upcast_dbar < 0.0 {
+        return Err(format!("--min-upcast-dbar must be 0 or more, got {}", min_upcast_dbar).into());
+    }
+    Ok(())
+}
+
 fn dispatch_concat(subcommand: ConcatSubcommand) -> Result<Config, Box<dyn Error>> {
     match subcommand {
         ConcatSubcommand::Convert {
             src_dir, output, pattern, no_renumber, no_pres_sort, keep_na_pres, threads,
             upcast, min_upcast_levels, min_upcast_rise, min_upcast_dbar, upcast_report,
         } => {
-            if !(0.0..=1.0).contains(&min_upcast_rise) {
-                return Err(format!("--min-upcast-rise must be between 0 and 1, got {}", min_upcast_rise).into());
-            }
-            if min_upcast_dbar.is_nan() || min_upcast_dbar < 0.0 {
-                return Err(format!("--min-upcast-dbar must be 0 or more, got {}", min_upcast_dbar).into());
-            }
+            check_upcast_settings(min_upcast_rise, min_upcast_dbar)?;
             let mut config = ConcatConfig::default();
             if let Some(p) = pattern { config.pattern = p; }
             if no_renumber { config.renumber = false; }
@@ -300,6 +305,20 @@ fn dispatch_concat(subcommand: ConcatSubcommand) -> Result<Config, Box<dyn Error
             config.upcast_report = upcast_report;
             concat::run_concat_parquet(&src_dir, &output, &config)?;
             Ok(Config { module: "concat".to_string(), target: "convert".to_string(), args: vec![] })
+        }
+        ConcatSubcommand::UpcastRecount { measures, prefix, min_upcast_levels, min_upcast_rise, min_upcast_dbar } => {
+            check_upcast_settings(min_upcast_rise, min_upcast_dbar)?;
+            let cfg = upcast::UpcastConfig {
+                mode: upcast::UpcastMode::Drop,
+                min_levels: min_upcast_levels,
+                min_rise: min_upcast_rise,
+                min_dbar: min_upcast_dbar,
+            };
+            let mut found = upcast::recount(&measures, &cfg)?;
+            let dropped: u64 = found.casts.iter().map(|c| c.n_dropped).sum();
+            eprintln!("Upcasts: {} cast(s) handled, {} level(s) dropped.", found.casts.len(), dropped);
+            upcast::write_reports(&prefix, &cfg, &mut found)?;
+            Ok(Config { module: "concat".to_string(), target: "upcast-recount".to_string(), args: vec![] })
         }
         ConcatSubcommand::Header { src_dir, output, pattern } => {
             let effective_pattern = pattern.as_deref().unwrap_or("*.yaml");

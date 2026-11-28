@@ -205,7 +205,7 @@ Each product's directory is downloaded under `source/` (override with
 ## `convert_data.sh`
 
 Converts the downloaded NetCDF to Parquet and metadata. Commands: `process`,
-`report`, `all` *(default)*, and `sweep`. The default runs `process` and then `report`, so
+`report`, `all` *(default)*, `merge` and `sweep`. The default runs `process` and then `report`, so
 the summaries in `report/` always match the data just converted; `process` alone
 leaves any earlier reports in place unchanged.
 
@@ -213,7 +213,8 @@ leaves any earlier reports in place unchanged.
 scripts/convert_data.sh                    # process + report, all regions
 scripts/convert_data.sh process arctic     # just convert + merge the Arctic
 scripts/convert_data.sh report             # rewrite the reports from the merged outputs
-scripts/convert_data.sh sweep mediterranean  # upcast counts at other settings
+scripts/convert_data.sh merge              # re-merge the existing per-file Parquet only
+scripts/convert_data.sh sweep mediterranean  # optional: upcast counts at other settings
 ```
 
 Reads the source NetCDF from `source/` (`-s/--src`); writes merged Parquet to
@@ -236,13 +237,35 @@ writes `report/convert/checkpres/<stem>.profiles.tsv`, `.platforms.tsv` and
 `.summary.tsv`: the profiles whose pressure does not increase in the source
 order. The summary page shows them in its **Pressure order** section.
 
-`sweep` re-runs the merge's upcast check to confirm its thresholds: at the
+`merge` merges the per-file Parquet that `process` already wrote again, with
+the upcast reports, without converting the NetCDF or the headers. Use it after
+updating ctddump, for example to write measures that `sweep` can read.
+
+`sweep` is optional and is not part of `all`. It is only needed to choose the
+upcast thresholds; the normal merge does not need it.
+
+`sweep` decides the merge's upcasts again to confirm its thresholds: at the
 defaults, and with one setting changed at a time to each value of
 `--sweep-levels` (default `"3 5 10"`), `--sweep-rises` (default `"0.3 0.5 0.8"`)
-and `--sweep-dbars` (default `"2 5 10"`). Each run writes only the upcast
-reports, to `report/convert/upcast/sweep/L<levels>_R<rise>_D<dbar>/<stem>.*.tsv`; its
-merged Parquet is discarded, so the real merged output is untouched. It needs
-the per-file Parquet from `process`, and it is not part of `all`.
+and `--sweep-dbars` (default `"2 5 10"`). Each setting writes the upcast
+reports to `report/convert/upcast/sweep/L<levels>_R<rise>_D<dbar>/<stem>.*.tsv`.
+It reads the measures the merge of `process` wrote
+(`report/convert/upcast/<stem>.measures.tsv`) with
+[`concat upcast-recount`](./commands/concat.md#concat-upcast-recount), so it takes
+seconds and leaves the merged output untouched. Those measures must come from
+ctddump 0.38 or later; with older ones, run `merge` first.
+
+`--full-sweep` merges the per-file Parquet again for each setting instead,
+discarding each merged Parquet. It writes the same reports, and is only worth
+running to check the recount.
+
+> **Warning: `--full-sweep` takes hours, and can take days.** Each setting is a
+> full merge of the product's per-file Parquet, and the default values make 7
+> settings per product, so it takes about seven times as long as the merge in
+> `process`. On the large products (Mediterranean GL and CORA) that can mean
+> days. Run it on one region at a time if you can, and on a machine where it can
+> run unattended (pass `-y` to skip the prompt). The script prints the number of
+> merges before it asks to start.
 
 ## `clean_data.sh`
 
