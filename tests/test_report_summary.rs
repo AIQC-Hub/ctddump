@@ -678,16 +678,17 @@ fn write_upcast(rep: &Path, stem: &str, mode: &str, platforms: &[(&str, u64, u64
     fs::create_dir_all(&dir).unwrap();
     let sum = |f: fn(&(&str, u64, u64, u64, u64)) -> u64| platforms.iter().map(f).sum::<u64>();
     let counts = format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         sum(|p| p.1),
         sum(|p| p.2),
         sum(|p| p.3),
+        platforms.len(), // one cast kept whole per platform
         sum(|p| p.2),
         sum(|p| p.4),
         platforms.len(),
         platforms.len()
     );
-    let head = "n_one_record\tn_split_records\tn_up_only\tn_records_dropped\tn_levels_dropped\tn_platforms\tn_files";
+    let head = "n_one_record\tn_split_records\tn_up_only\tn_kept_whole\tn_records_dropped\tn_levels_dropped\tn_platforms\tn_files";
     fs::write(
         mark.join(format!("{stem}.summary.tsv")),
         format!("upcast\tmin_upcast_levels\tmin_upcast_rise\tmin_upcast_dbar\t{head}\n{mode}\t5\t0.5\t5\t{counts}\n"),
@@ -695,10 +696,10 @@ fn write_upcast(rep: &Path, stem: &str, mode: &str, platforms: &[(&str, u64, u64
     .unwrap();
     fs::write(dir.join(format!("{stem}.summary.tsv")), format!("{head}\n{counts}\n")).unwrap();
     let mut s = String::from(
-        "platform_code\tn_files\tn_one_record\tn_split_records\tn_up_only\tn_records_dropped\tn_levels_dropped\tfirst_date\tlast_date\n",
+        "platform_code\tn_files\tn_one_record\tn_split_records\tn_up_only\tn_kept_whole\tn_records_dropped\tn_levels_dropped\tfirst_date\tlast_date\n",
     );
     for (code, one, split, up, lev) in platforms {
-        s.push_str(&format!("{code}\t1\t{one}\t{split}\t{up}\t{split}\t{lev}\t2015-10-30\t2016-01-01\n"));
+        s.push_str(&format!("{code}\t1\t{one}\t{split}\t{up}\t1\t{split}\t{lev}\t2015-10-30\t2016-01-01\n"));
     }
     fs::write(dir.join(format!("{stem}.platforms.tsv")), s).unwrap();
 }
@@ -720,7 +721,8 @@ fn drop_upcasts_stage_follows_the_region_filter() {
     assert!(md.contains("| Full casts in one record | 3 |"), "{md}");
     assert!(md.contains("| Casts split over records | 2,390 |"), "{md}");
     assert!(md.contains("| Upcast levels dropped | 1,800,000 |"), "{md}");
-    assert!(md.contains("| FGTO | 2 | 1,947 | 3 | 1,500,000 | 2015-10-30 | 2016-01-01 |"), "{md}");
+    assert!(md.contains("| Casts kept whole (temperature or salinity only in the upcast) | 2 |"), "{md}");
+    assert!(md.contains("| FGTO | 2 | 1,947 | 3 | 1 | 1,500,000 | 2015-10-30 | 2016-01-01 |"), "{md}");
     assert!(md.find("| FGTO |").unwrap() < md.find("| FKJB |").unwrap(), "{md}");
     assert!(md.contains("clean/droppres/nrt_mo_gl.platforms.tsv"), "{md}");
     assert!(md.contains("convert/upcast/nrt_mo_gl.summary.tsv"), "{md}");

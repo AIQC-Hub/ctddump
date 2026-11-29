@@ -251,11 +251,15 @@ fn casts_of(groups: Vec<(GroupMeta, BTreeMap<u32, RecAcc>)>) -> Found {
                 n_obs: r.rows.len(),
                 n_rows_after: r.rows.iter().filter(|x| x.2).count(),
                 m: upcast::measure(&vals, &cfg),
+                // The outcomes are already decided: validity is not needed.
+                valid: Default::default(),
             });
             outcomes.push(r.outcome);
         }
         let has = |o: Outcome| outcomes.contains(&o);
-        let case = if has(Outcome::Dropped) {
+        let case = if has(Outcome::KeptWhole) {
+            Some(CastCase::KeptWhole)
+        } else if has(Outcome::Dropped) {
             Some(CastCase::SplitRecords)
         } else if has(Outcome::Trimmed) {
             Some(CastCase::OneRecord)

@@ -286,7 +286,7 @@ const DESC_PRES_ORDER: &str = "Checks, before the merge, that pressure increases
     any pressure are not checked (the merge drops them). Nothing is removed here.";
 
 const DESC_PRES_ORDER_PLATFORMS: &str = "The platforms with the most such profiles, at most 10; the \
-    full list, and every profile with its time and position, are in the checkpres reports.";
+    full list, and every profile with its time and position, are in the pressure-order reports.";
 
 /// The Pressure order section lists at most this many platforms.
 const PRES_ORDER_TOP: usize = 10;
@@ -297,13 +297,16 @@ const DESC_UPCAST: &str = "Full CTD casts, a downcast to depth followed by an up
     variable with its flags. It runs after the QC and region filters, so the counts are those of the \
     data that is kept. A cast is found in one record (the levels after the deepest one form the upcast) or split \
     over records of the same file, platform, time and position (the upcast records are dropped \
-    whole). Records with an upcast only are kept and sorted, since they are the only copy. A pass \
+    whole). Records with an upcast only are kept and sorted, since they are the only copy, and so is \
+    a whole cast whose temperature or salinity has valid values only in the upcast (dropping it would \
+    leave the profile without that variable, and `dropna` would drop it). A pass \
     counts when it has at least the minimum number of levels and spans at least the minimum share of \
     the record's pressure range and the minimum number of decibars; everything else is sorted as \
     before.";
 
 const DESC_UPCAST_CASES: &str = "The casts by how they were found. \"Records\" counts the source \
-    records of these casts, \"Kept\" and \"Dropped\" their levels. An upcast-only group drops nothing.";
+    records of these casts, \"Kept\" and \"Dropped\" their levels. An upcast-only group, and a cast kept \
+    whole, drop nothing.";
 
 const DESC_UPCAST_LARGEST: &str = "The casts that lost the most levels, at most 10, for checking by \
     hand: the source file, its records (dropped ones in the next column), the time, and the pressure \
@@ -763,6 +766,7 @@ fn upcast_tables(p: &StemPaths) -> Result<Option<TablesAndFiles>, Box<dyn Error>
         vec!["Full casts in one record".into(), fmt_int(get("n_one_record"))],
         vec!["Casts split over records".into(), fmt_int(get("n_split_records"))],
         vec!["Groups with upcast records only (kept)".into(), fmt_int(get("n_up_only"))],
+        vec!["Casts kept whole (temperature or salinity only in the upcast)".into(), fmt_int(get("n_kept_whole"))],
         vec!["Upcast records dropped".into(), fmt_int(get("n_records_dropped"))],
         vec!["Upcast levels dropped".into(), fmt_int(get("n_levels_dropped"))],
         vec!["Platforms with such casts".into(), fmt_int(get("n_platforms"))],
@@ -812,6 +816,7 @@ fn upcast_tables(p: &StemPaths) -> Result<Option<TablesAndFiles>, Box<dyn Error>
                     fmt_int(num(r, "n_one_record")),
                     fmt_int(num(r, "n_split_records")),
                     fmt_int(num(r, "n_up_only")),
+                    fmt_int(num(r, "n_kept_whole")),
                     fmt_int(num(r, "n_levels_dropped")),
                     cell(r, "first_date"),
                     cell(r, "last_date"),
@@ -822,7 +827,7 @@ fn upcast_tables(p: &StemPaths) -> Result<Option<TablesAndFiles>, Box<dyn Error>
             tables.push(Table {
                 title: Some("Platforms".into()),
                 desc: DESC_UPCAST_PLATFORMS.into(),
-                headers: ["Platform", "In one record", "Split", "Upcast only", "Levels dropped", "First", "Last"]
+                headers: ["Platform", "In one record", "Split", "Upcast only", "Kept whole", "Levels dropped", "First", "Last"]
                     .iter()
                     .map(|s| s.to_string())
                     .collect(),
@@ -846,6 +851,7 @@ fn upcast_case_tables(pt: &Tsv) -> Vec<Table> {
         ("one_record", "Full cast in one record"),
         ("split_records", "Split over records"),
         ("up_only", "Upcast records only"),
+        ("kept_whole", "Kept whole"),
     ] {
         let rows: Vec<&Vec<String>> = pt.rows.iter().filter(|r| cell(r, "case") == case).collect();
         if rows.is_empty() {
@@ -890,7 +896,7 @@ fn upcast_case_tables(pt: &Tsv) -> Vec<Table> {
                 cell(r, "case").replace('_', " "),
                 fmt_int(num(r, "n_kept")),
                 fmt_int(num(r, "n_dropped")),
-                format!("{} to {}", cell(r, "pres_min_kept"), cell(r, "pres_max_kept")),
+                fmt_pres_range(&cell(r, "pres_min_kept"), &cell(r, "pres_max_kept")),
             ]
         })
         .collect();
@@ -1298,6 +1304,21 @@ fn fmt_deg(v: Option<f64>) -> String {
     }
 }
 
+/// A kept pressure range, `min to max` in dbar, to 2 decimals without trailing
+/// zeros: pressures derived from depth are stored as `f32`, and `1.9999965 to
+/// 3522.0022` reads better as `2 to 3522`. A value that does not parse is kept.
+pub(super) fn fmt_pres_range(min: &str, max: &str) -> String {
+    let f = |s: &str| match s.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() => {
+            let t = format!("{v:.2}");
+            let t = t.trim_end_matches('0').trim_end_matches('.');
+            if t == "-0" { "0".to_string() } else { t.to_string() }
+        }
+        _ => s.trim().to_string(),
+    };
+    format!("{} to {}", f(min), f(max))
+}
+
 /// Integer with thousands separators, e.g. `12345` → `12,345`.
 pub(super) fn fmt_int(n: u64) -> String {
     let digits = n.to_string();
@@ -1433,4 +1454,17 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fmt_pres_range;
+
+    #[test]
+    fn pressure_ranges_drop_float_noise() {
+        assert_eq!(fmt_pres_range("1.9999965", "3522.0022"), "2 to 3522");
+        assert_eq!(fmt_pres_range("2.03", "277.36"), "2.03 to 277.36");
+        assert_eq!(fmt_pres_range("5.4", "330.9"), "5.4 to 330.9");
+        assert_eq!(fmt_pres_range("0.001", ""), "0 to ");
+    }
 }

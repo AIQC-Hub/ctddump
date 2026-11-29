@@ -17,12 +17,13 @@
 //! Sections whose files are absent are left out. The page uses the same Markdown
 //! and HTML renderers as `report summary`.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use super::summary::{fmt_int, parse_u64, path_str, render_html, render_md, Section, Table, Tsv};
+use super::summary::{fmt_int, fmt_pres_range, parse_u64, path_str, render_html, render_md, Section, Table, Tsv};
 use crate::cli::SummaryFormat;
 
 /// Everything [`run`] needs.
@@ -43,7 +44,8 @@ const DESC_PRODUCTS: &str = "Full CTD casts in the cleaned data of every product
     the QC and region filters (`droppres`), so the counts are those of the data that is kept. The \
     downcast is kept and the upcast dropped: the levels after the deepest one for a cast in one \
     record, the upcast records for a cast split over records of the same file, platform, time and \
-    position. Groups of upcast records only are kept and sorted, since they are the only copy. Each \
+    position. Groups of upcast records only are kept and sorted, since they are the only copy, and so \
+    is a whole cast whose temperature or salinity has valid values only in the upcast. Each \
     product's own page breaks these down further.";
 
 const DESC_SWEEP: &str = "The counts over whole files, before the region and QC filters, at the \
@@ -135,8 +137,12 @@ pub fn run(o: Opts) -> Result<(), Box<dyn Error>> {
 }
 
 /// Counts of one upcast summary TSV, in table order.
-const COUNT_COLS: [&str; 7] =
-    ["n_one_record", "n_split_records", "n_up_only", "n_records_dropped", "n_levels_dropped", "n_platforms", "n_files"];
+const COUNT_COLS: [&str; 8] = [
+    "n_one_record", "n_split_records", "n_up_only", "n_kept_whole", "n_records_dropped", "n_levels_dropped",
+    "n_platforms", "n_files",
+];
+/// The counts that sum across products (all but platforms and files).
+const N_SUMMED: usize = 6;
 
 /// The counts from droppres's summaries (`drop_dir`), the settings from
 /// markpres's (`mark_dir`).
@@ -176,7 +182,7 @@ fn products_section(
         let mut row = vec!["All products".to_string(), String::new()];
         // Platforms and files can repeat across products, so they are not summed.
         for (i, n) in totals.iter().enumerate() {
-            row.push(if i >= 5 { String::new() } else { fmt_int(*n) });
+            row.push(if i >= N_SUMMED { String::new() } else { fmt_int(*n) });
         }
         rows.push(row);
     }
@@ -209,6 +215,7 @@ fn products_section(
                 "In one record",
                 "Split",
                 "Upcast only",
+                "Kept whole",
                 "Records dropped",
                 "Levels dropped",
                 "Platforms",
@@ -258,7 +265,7 @@ fn sweep_section(dir: &Path, stems: &[(String, String)]) -> Result<Option<Sectio
                 fmt_num(st.1),
                 fmt_num(st.2),
             ];
-            for c in &COUNT_COLS[..5] {
+            for c in &COUNT_COLS[..N_SUMMED] {
                 row.push(fmt_int(t.sum_u64(c)));
             }
             splits.push((*st, t.sum_u64("n_split_records")));
@@ -289,6 +296,7 @@ fn sweep_section(dir: &Path, stems: &[(String, String)]) -> Result<Option<Sectio
                 "In one record",
                 "Split",
                 "Upcast only",
+                "Kept whole",
                 "Records dropped",
                 "Levels dropped",
             ]),
@@ -307,6 +315,33 @@ fn sweep_section(dir: &Path, stems: &[(String, String)]) -> Result<Option<Sectio
     }))
 }
 
+/// The outcome `markpres` gave one record, from the product's measures
+/// (read once per product and kept in `cache`), or `None` when there are no
+/// measures or the record is not in them.
+fn record_outcome(
+    dir: &Path,
+    stem: &str,
+    cache: &mut HashMap<String, Option<Tsv>>,
+    file: &str,
+    record: &str,
+) -> Result<Option<String>, Box<dyn Error>> {
+    if !cache.contains_key(stem) {
+        let path = dir.join(format!("{stem}.measures.tsv"));
+        let t = if path.exists() { Some(Tsv::read(&path)?) } else { None };
+        cache.insert(stem.to_string(), t);
+    }
+    let Some(t) = cache.get(stem).and_then(Option::as_ref) else {
+        return Ok(None);
+    };
+    let (Some(fi), Some(pi), Some(oi)) = (t.col("filename"), t.col("profile_no"), t.col("outcome")) else {
+        return Ok(None);
+    };
+    Ok(t.rows
+        .iter()
+        .find(|r| r.get(fi).map(String::as_str) == Some(file) && r.get(pi).map(String::as_str) == Some(record))
+        .and_then(|r| r.get(oi).cloned()))
+}
+
 fn check_section(dir: &Path, stems: &[(String, String)], check: &Path) -> Result<Section, Box<dyn Error>> {
     let ct = Tsv::read(check)?;
     let ccell = |r: &[String], name: &str| ct.col(name).and_then(|i| r.get(i)).map(|s| s.trim().to_string()).unwrap_or_default();
@@ -319,6 +354,7 @@ fn check_section(dir: &Path, stems: &[(String, String)], check: &Path) -> Result
         }
     }
 
+    let mut measures: HashMap<String, Option<Tsv>> = HashMap::new();
     let mut rows = Vec::new();
     for c in &ct.rows {
         let (file, record, want, only) =
@@ -340,12 +376,19 @@ fn check_section(dir: &Path, stems: &[(String, String)], check: &Path) -> Result
                     "split_records" if dropped.split(',').any(|n| n == record) => {
                         format!("split cast: this record dropped (records {})", cell(r, "profile_no").replace(',', ", "))
                     }
-                    "split_records" => format!(
-                        "split cast: this record kept, {} dropped",
-                        dropped.replace(',', ", ")
-                    ),
+                    "split_records" => {
+                        // A kept record of a split cast may itself be a full
+                        // cast, trimmed at its deepest level (the measures say).
+                        let trimmed = record_outcome(dir, stem, &mut measures, &file, &record)?.as_deref() == Some("trimmed");
+                        format!(
+                            "split cast: this record {}, {} dropped",
+                            if trimmed { "trimmed to its downcast" } else { "kept" },
+                            dropped.replace(',', ", ")
+                        )
+                    }
                     "one_record" => "full cast in one record: upcast dropped".into(),
                     "up_only" => "upcast records only: kept and sorted".into(),
+                    "kept_whole" => "kept whole: temperature or salinity only in the upcast".into(),
                     other => other.to_string(),
                 };
                 rows.push(vec![
@@ -356,7 +399,7 @@ fn check_section(dir: &Path, stems: &[(String, String)], check: &Path) -> Result
                     result,
                     fmt_int(num(r, "n_kept")),
                     fmt_int(num(r, "n_dropped")),
-                    format!("{} to {}", cell(r, "pres_min_kept"), cell(r, "pres_max_kept")),
+                    fmt_pres_range(&cell(r, "pres_min_kept"), &cell(r, "pres_max_kept")),
                 ]);
             }
         }

@@ -45,7 +45,7 @@ file, as `markpres --upcast-report` counts them over whole files:
 
 | File | Content |
 |------|---------|
-| `<PREFIX>.summary.tsv` | One row: `n_one_record`, `n_split_records`, `n_up_only`, `n_records_dropped`, `n_levels_dropped`, `n_platforms`, `n_files`. The settings are not in the data; they are in `markpres`'s summary. |
+| `<PREFIX>.summary.tsv` | One row: `n_one_record`, `n_split_records`, `n_up_only`, `n_kept_whole`, `n_records_dropped`, `n_levels_dropped`, `n_platforms`, `n_files`. The settings are not in the data; they are in `markpres`'s summary. |
 | `<PREFIX>.profiles.tsv` | One row per cast, with the same columns as `markpres`'s. |
 | `<PREFIX>.platforms.tsv` | The same counts by platform, with the first and last date. |
 

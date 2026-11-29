@@ -72,7 +72,7 @@ schema above.
 |--------|------|---------|
 | `src_profile_no` | `u32` | the record's `profile_no` in the source file |
 | `src_observation_no` | `u32` | the level's `observation_no` in the source file: its stored order, which survives the merge's sort |
-| `upcast_outcome` | `String` | the record's outcome: `trimmed`, `dropped`, `kept_down`, `kept_up_only` or `sorted` |
+| `upcast_outcome` | `String` | the record's outcome: `trimmed`, `dropped`, `kept_down`, `kept_up_only`, `kept_whole` or `sorted` |
 | `is_upcast` | `bool` | `true` for a level `droppres` drops |
 
 ## Data mode

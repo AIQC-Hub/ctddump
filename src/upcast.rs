@@ -256,6 +256,9 @@ pub enum CastCase {
     SplitRecords,
     /// Up records only: kept and sorted as before.
     UpOnly,
+    /// A full cast in one record or split over records, kept whole because
+    /// temperature or salinity has valid values only in the upcast.
+    KeptWhole,
 }
 
 impl CastCase {
@@ -264,6 +267,7 @@ impl CastCase {
             CastCase::OneRecord => "one_record",
             CastCase::SplitRecords => "split_records",
             CastCase::UpOnly => "up_only",
+            CastCase::KeptWhole => "kept_whole",
         }
     }
 }
@@ -307,6 +311,9 @@ pub enum Outcome {
     KeptDown,
     /// An up record of a group without a down record: kept.
     KeptUpOnly,
+    /// A record of a cast kept whole: dropping the upcast would leave no valid
+    /// temperature or salinity in the cast.
+    KeptWhole,
 }
 
 impl Outcome {
@@ -317,11 +324,12 @@ impl Outcome {
             Outcome::Dropped => "dropped",
             Outcome::KeptDown => "kept_down",
             Outcome::KeptUpOnly => "kept_up_only",
+            Outcome::KeptWhole => "kept_whole",
         }
     }
 
     pub fn parse(s: &str) -> Option<Outcome> {
-        [Outcome::Sorted, Outcome::Trimmed, Outcome::Dropped, Outcome::KeptDown, Outcome::KeptUpOnly]
+        [Outcome::Sorted, Outcome::Trimmed, Outcome::Dropped, Outcome::KeptDown, Outcome::KeptUpOnly, Outcome::KeptWhole]
             .into_iter()
             .find(|o| o.as_str() == s)
     }
@@ -341,6 +349,7 @@ pub struct MeasureRow {
     /// Stored rows after the deepest level: the rows a trim drops.
     pub n_rows_after: usize,
     pub m: Measures,
+    pub valid: Valid,
     pub outcome: Outcome,
 }
 
@@ -364,6 +373,24 @@ struct Record {
     rows: Vec<usize>,
 }
 
+/// Valid (present, not NaN) temperature and salinity values among the levels
+/// of a record that have a pressure: down to and including the deepest level
+/// (`*_down`, what a trim keeps) and after it (`*_up`, what a trim drops).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Valid {
+    pub temp_down: usize,
+    pub temp_up: usize,
+    pub psal_down: usize,
+    pub psal_up: usize,
+}
+
+impl Valid {
+    /// `[(down, up)]` for temperature and salinity.
+    fn pairs(&self) -> [(usize, usize); 2] {
+        [(self.temp_down, self.temp_up), (self.psal_down, self.psal_up)]
+    }
+}
+
 /// One record of a group, as the decision sees it.
 #[derive(Debug, Clone)]
 pub struct RecInfo {
@@ -374,6 +401,8 @@ pub struct RecInfo {
     pub n_rows_after: usize,
     /// `None` for a record without a finite pressure.
     pub m: Option<Measures>,
+    /// Valid temperature and salinity, before and after the deepest level.
+    pub valid: Valid,
 }
 
 /// The group key shared by the records `concat` would join, kept apart by file.
@@ -387,7 +416,9 @@ pub struct GroupMeta {
 }
 
 /// Classify the records of one group at `cfg` (setting each one's shape) and
-/// decide what happens to each. A trimmed full cast counts as down.
+/// decide what happens to each. A trimmed full cast counts as down. A cast
+/// whose kept levels would hold no valid temperature, or no valid salinity,
+/// while its upcast does, is kept whole instead (see [`loses_a_variable`]).
 pub fn decide(recs: &mut [RecInfo], cfg: &UpcastConfig) -> (Vec<Outcome>, Option<CastCase>) {
     let mut outcomes = vec![Outcome::Sorted; recs.len()];
     let mut shapes = Vec::with_capacity(recs.len());
@@ -431,7 +462,37 @@ pub fn decide(recs: &mut [RecInfo], cfg: &UpcastConfig) -> (Vec<Outcome>, Option
     } else {
         None
     };
+    if matches!(case, Some(CastCase::OneRecord | CastCase::SplitRecords)) && loses_a_variable(recs, &outcomes) {
+        for o in outcomes.iter_mut() {
+            if matches!(o, Outcome::Trimmed | Outcome::Dropped | Outcome::KeptDown) {
+                *o = Outcome::KeptWhole;
+            }
+        }
+        return (outcomes, Some(CastCase::KeptWhole));
+    }
     (outcomes, case)
+}
+
+/// Whether dropping the upcast would leave the group without a variable that
+/// it has: temperature or salinity with valid values in the levels to drop and
+/// none in the levels kept. `dropna` would then drop the whole profile, so the
+/// cast is better kept whole (both passes sorted together, as before 0.38).
+fn loses_a_variable(recs: &[RecInfo], outcomes: &[Outcome]) -> bool {
+    (0..2).any(|v| {
+        let (mut kept, mut dropped) = (0usize, 0usize);
+        for (r, o) in recs.iter().zip(outcomes) {
+            let (down, up) = r.valid.pairs()[v];
+            match o {
+                Outcome::Trimmed => {
+                    kept += down;
+                    dropped += up;
+                }
+                Outcome::Dropped => dropped += down + up,
+                _ => kept += down + up,
+            }
+        }
+        kept == 0 && dropped > 0
+    })
 }
 
 /// Add one decided group to `found`: a [`MeasureRow`] per record when any record
@@ -451,6 +512,7 @@ pub fn report_group(meta: &GroupMeta, recs: &[RecInfo], outcomes: &[Outcome], ca
                 n_obs: r.n_obs,
                 n_rows_after: r.n_rows_after,
                 m,
+                valid: r.valid,
                 outcome: *o,
             });
         }
@@ -486,7 +548,7 @@ pub fn report_group(meta: &GroupMeta, recs: &[RecInfo], outcomes: &[Outcome], ca
     let upcast = recs
         .iter()
         .zip(outcomes)
-        .filter(|(_, o)| matches!(o, Outcome::Trimmed | Outcome::Dropped | Outcome::KeptUpOnly))
+        .filter(|(_, o)| matches!(o, Outcome::Trimmed | Outcome::Dropped | Outcome::KeptUpOnly | Outcome::KeptWhole))
         .filter_map(|(r, _)| r.m)
         .max_by(|a, b| a.rise.partial_cmp(&b.rise).unwrap_or(std::cmp::Ordering::Equal));
     let mut profile_nos: Vec<u32> = recs.iter().map(|r| r.profile_no).collect();
@@ -557,6 +619,17 @@ pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dy
     let lat = lat_s.f64()?;
     let pres_s = df.column("pres")?.cast(&DataType::Float32)?;
     let pres = pres_s.f32()?;
+    // Temperature and salinity, only to know where they have valid values; a
+    // file without one counts as having none.
+    let var = |name: &str| -> Result<Series, Box<dyn Error>> {
+        Ok(match df.column(name) {
+            Ok(c) => c.cast(&DataType::Float64)?,
+            Err(_) => Series::full_null(name.into(), h, &DataType::Float64),
+        })
+    };
+    let (temp_s, psal_s) = (var("temp")?, var("psal")?);
+    let (temp, psal) = (temp_s.f64()?, psal_s.f64()?);
+    let ok = |c: &Float64Chunked, r: usize| c.get(r).is_some_and(|v| !v.is_nan());
 
     // Group key -> records (in first-seen order); record key -> index.
     type GroupKey = (String, String, Option<i64>, u64, u64);
@@ -605,7 +678,20 @@ pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dy
             let cut = m.map(|m| finite[m.k].0);
             // Every stored row after the deepest level (missing pressures there too).
             let n_rows_after = cut.map_or(0, |c| rec.rows.iter().filter(|&&r| r > c).count());
-            recs.push(RecInfo { profile_no: rec.profile_no, n_obs: rec.rows.len(), n_rows_after, m });
+            let mut valid = Valid::default();
+            if let Some(m) = m {
+                for (i, &(r, _)) in finite.iter().enumerate() {
+                    let (t, s) = (ok(temp, r) as usize, ok(psal, r) as usize);
+                    if i <= m.k {
+                        valid.temp_down += t;
+                        valid.psal_down += s;
+                    } else {
+                        valid.temp_up += t;
+                        valid.psal_up += s;
+                    }
+                }
+            }
+            recs.push(RecInfo { profile_no: rec.profile_no, n_obs: rec.rows.len(), n_rows_after, m, valid });
             cuts.push(cut);
         }
         let (outcomes, case) = decide(&mut recs, cfg);
@@ -632,10 +718,10 @@ pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dy
 }
 
 /// The columns [`recount`] needs from a measures TSV.
-const RECOUNT_COLUMNS: [&str; 17] = [
+const RECOUNT_COLUMNS: [&str; 21] = [
     "filename", "platform_code", "profile_no", "profile_timestamp", "longitude", "latitude", "n_obs", "n_pres",
     "pres_first", "pres_last", "pres_min", "pres_max", "deepest_index", "n_after", "pres_min_before",
-    "pres_min_after", "n_rows_after",
+    "pres_min_after", "n_rows_after", "n_temp_down", "n_temp_up", "n_psal_down", "n_psal_up",
 ];
 
 /// Decide the records of a measures TSV (`<prefix>.measures.tsv`, written by
@@ -727,6 +813,12 @@ pub fn recount(measures_tsv: &Path, cfg: &UpcastConfig) -> Result<Found, Box<dyn
             n_obs: parse!(6, usize),
             n_rows_after: parse!(16, usize),
             m: Some(m),
+            valid: Valid {
+                temp_down: parse!(17, usize),
+                temp_up: parse!(18, usize),
+                psal_down: parse!(19, usize),
+                psal_up: parse!(20, usize),
+            },
         });
     }
     let mut found = Found::default();
@@ -746,6 +838,7 @@ struct PlatAgg {
     n_one_record: u64,
     n_split_records: u64,
     n_up_only: u64,
+    n_kept_whole: u64,
     n_records_dropped: u64,
     n_levels_dropped: u64,
     first: Option<i64>,
@@ -850,6 +943,7 @@ pub fn write_reports(
             CastCase::OneRecord => a.n_one_record += 1,
             CastCase::SplitRecords => a.n_split_records += 1,
             CastCase::UpOnly => a.n_up_only += 1,
+            CastCase::KeptWhole => a.n_kept_whole += 1,
         }
         a.n_records_dropped += r.dropped_profile_nos.len() as u64;
         a.n_levels_dropped += r.n_dropped;
@@ -861,17 +955,18 @@ pub fn write_reports(
     let mut f = create(&with_suffix(prefix, ".platforms.tsv"))?;
     writeln!(
         f,
-        "platform_code\tn_files\tn_one_record\tn_split_records\tn_up_only\tn_records_dropped\tn_levels_dropped\tfirst_date\tlast_date"
+        "platform_code\tn_files\tn_one_record\tn_split_records\tn_up_only\tn_kept_whole\tn_records_dropped\tn_levels_dropped\tfirst_date\tlast_date"
     )?;
     for (code, a) in &plats {
         writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             code,
             a.files.len(),
             a.n_one_record,
             a.n_split_records,
             a.n_up_only,
+            a.n_kept_whole,
             a.n_records_dropped,
             a.n_levels_dropped,
             fmt_date(a.first),
@@ -888,17 +983,18 @@ pub fn write_reports(
     }
     writeln!(
         f,
-        "n_one_record\tn_split_records\tn_up_only\tn_records_dropped\tn_levels_dropped\tn_platforms\tn_files"
+        "n_one_record\tn_split_records\tn_up_only\tn_kept_whole\tn_records_dropped\tn_levels_dropped\tn_platforms\tn_files"
     )?;
     if let Some(cfg) = cfg {
         write!(f, "{}\t{}\t{}\t{}\t", cfg.mode.as_str(), cfg.min_levels, cfg.min_rise, cfg.min_dbar)?;
     }
     writeln!(
         f,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         count(CastCase::OneRecord),
         count(CastCase::SplitRecords),
         count(CastCase::UpOnly),
+        count(CastCase::KeptWhole),
         rows.iter().map(|r| r.dropped_profile_nos.len() as u64).sum::<u64>(),
         rows.iter().map(|r| r.n_dropped).sum::<u64>(),
         plats.len(),
@@ -916,13 +1012,14 @@ fn write_measures(prefix: &Path, ms: &mut [MeasureRow]) -> Result<(), Box<dyn Er
         f,
         "filename\tplatform_code\tprofile_no\tprofile_timestamp\tlongitude\tlatitude\tn_obs\tn_pres\t\
          pres_first\tpres_last\tpres_min\tpres_max\tdeepest_index\tn_after\tdescent_dbar\tdescent_share\t\
-         rise_dbar\trise_share\tclass\toutcome\tpres_min_before\tpres_min_after\tn_rows_after"
+         rise_dbar\trise_share\tclass\toutcome\tpres_min_before\tpres_min_after\tn_rows_after\t\
+         n_temp_down\tn_temp_up\tn_psal_down\tn_psal_up"
     )?;
     for r in ms.iter() {
         let m = &r.m;
         writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.filename,
             r.platform_code,
             r.profile_no,
@@ -946,6 +1043,10 @@ fn write_measures(prefix: &Path, ms: &mut [MeasureRow]) -> Result<(), Box<dyn Er
             m.min_before.map(|v| v.to_string()).unwrap_or_default(),
             m.min_after.map(|v| v.to_string()).unwrap_or_default(),
             r.n_rows_after,
+            r.valid.temp_down,
+            r.valid.temp_up,
+            r.valid.psal_down,
+            r.valid.psal_up,
         )?;
     }
     f.flush()?;

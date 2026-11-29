@@ -106,16 +106,16 @@ fn upcast_page_collects_products_sweep_and_checks() {
     // By product, with a total row (platforms and files not summed).
     assert!(md.contains("## By product"), "{md}");
     assert!(md.contains("at least 5 levels per pass, rising at least 0.5 of the record's pressure range and at least 5 dbar"), "{md}");
-    assert!(md.contains("| Mediterranean GL | dropped | 1 | 2 | 2 | 2 | 1,114 | 4 | 4 |"), "{md}");
-    assert!(md.contains("| Mediterranean CORA | dropped | 0 | 2 | 0 | 2 | 967 | 1 | 1 |"), "{md}");
-    assert!(md.contains("| All products |  | 1 | 4 | 2 | 4 | 2,081 |  |  |"), "{md}");
+    assert!(md.contains("| Mediterranean GL | dropped | 1 | 2 | 2 | 0 | 2 | 1,114 | 4 | 4 |"), "{md}");
+    assert!(md.contains("| Mediterranean CORA | dropped | 0 | 2 | 0 | 0 | 2 | 967 | 1 | 1 |"), "{md}");
+    assert!(md.contains("| All products |  | 1 | 4 | 2 | 0 | 4 | 2,081 |  |  |"), "{md}");
     assert!(!md.contains("Baltic GL"), "{md}");
 
     // Sweep: default first, then one change at a time; at rise 0.99 the full cast
     // is not found, at a 2 dbar floor the shallow heave record is.
     assert!(md.contains("## Settings"), "{md}");
     assert!(md.contains("**Mediterranean GL**"), "{md}");
-    let d = md.find("| default | 5 | 0.5 | 5 | 1 | 2 | 2 | 2 | 1,114 |").expect("default row");
+    let d = md.find("| default | 5 | 0.5 | 5 | 1 | 2 | 2 | 0 | 2 | 1,114 |").expect("default row");
     let l3 = md.find("| levels | 3 | 0.5 | 5 |").unwrap();
     let r = md.find("| rise | 5 | 0.99 | 5 | 0 | 2 |").unwrap();
     let f = md.find("| floor | 5 | 0.5 | 2 | 2 | 2 |").unwrap();
@@ -204,4 +204,36 @@ fn upcast_plots_page_without_sweep_says_so() {
     ]);
     let md = fs::read_to_string(&dest).unwrap();
     assert!(md.contains("No settings sweep was found"), "{md}");
+}
+
+#[test]
+fn check_table_says_when_a_kept_split_record_was_trimmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rep, _g, _) = report_tree(dir.path());
+    // Make record 5048, the kept downcast of the split cast, a trimmed one in
+    // the measures, as FKJB 3469 is in the real data.
+    let m = rep.join("convert/upcast/nrt_mo_gl.measures.tsv");
+    let text = fs::read_to_string(&m).unwrap();
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap().split('\t').collect();
+    let col = |n: &str| header.iter().position(|h| *h == n).unwrap();
+    let (fi, pi, oi) = (col("filename"), col("profile_no"), col("outcome"));
+    let mut out = vec![header.join("\t")];
+    let mut hit = false;
+    for l in lines {
+        let mut f: Vec<String> = l.split('\t').map(str::to_string).collect();
+        if f[fi] == "GL_PR_CT_SPLT" && f[pi] == "5048" {
+            assert_eq!(f[oi], "kept_down");
+            f[oi] = "trimmed".into();
+            hit = true;
+        }
+        out.push(f.join("\t"));
+    }
+    assert!(hit);
+    fs::write(&m, out.join("\n") + "\n").unwrap();
+
+    let dest = dir.path().join("upcast.md");
+    dispatch(&["report", "upcast", "--report-dir", rep.to_str().unwrap(), "-o", dest.to_str().unwrap(), "nrt_mo_gl"]);
+    let md = fs::read_to_string(&dest).unwrap();
+    assert!(md.contains("| GL_PR_CT_SPLT | 5048 | keep 5048 | nrt_mo_gl | split cast: this record trimmed to its downcast, 5049 dropped |"), "{md}");
 }

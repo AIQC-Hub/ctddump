@@ -615,6 +615,9 @@ fn mark_file(path: &Path, dest: Option<&Path>, cfg: &UpcastConfig) -> Result<Fou
             opt_col(&schema, "latitude", DataType::Float64),
             col("pres").cast(DataType::Float32),
             opt_col(&schema, "observation_no", DataType::UInt32),
+            // Where a cast has valid temperature and salinity.
+            opt_col(&schema, "temp", DataType::Float64),
+            opt_col(&schema, "psal", DataType::Float64),
         ])
         .collect()?;
     let (marks, found) = upcast::mark(&proj, cfg)?;

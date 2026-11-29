@@ -311,26 +311,33 @@ fn test_upcast_rejects_bad_rise() {
     assert!(handle_dispatch(&args).is_err());
 }
 
-/// droppres runs before dropna, because dropna judges a whole profile: a
-/// profile whose only salinity is in its upcast has none once droppres is done,
-/// and only a dropna after droppres sees that.
-#[test]
-fn test_dropna_after_droppres_sees_the_downcast_alone() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("src");
-    std::fs::create_dir_all(&src).unwrap();
-    let mut pres = ramp(2.0, 200.0, 50);
-    pres.extend(ramp(195.0, 5.0, 40));
+/// Write `GL_PR_CT_SALT.parquet`: records of one cast (same time and position),
+/// each with its pressures and salinity (`None` = missing); temperature is valid
+/// everywhere.
+/// One record for [`write_salt`]: `profile_no`, pressures, salinity.
+type SaltRec = (u32, Vec<f32>, Vec<Option<f32>>);
+
+fn write_salt(src: &Path, recs: &[SaltRec]) {
+    std::fs::create_dir_all(src).unwrap();
+    let (mut pn, mut obs, mut pres, mut psal) = (vec![], vec![], vec![], vec![]);
+    for (no, p, s) in recs {
+        assert_eq!(p.len(), s.len());
+        for i in 0..p.len() {
+            pn.push(*no);
+            obs.push(i as u32 + 1);
+            pres.push(p[i]);
+            psal.push(s[i]);
+        }
+    }
     let n = pres.len();
-    let psal: Vec<Option<f32>> = (0..n).map(|i| if i >= 50 { Some(35.0) } else { None }).collect();
     let ts = Series::new("profile_timestamp".into(), vec![T0; n])
         .cast(&DataType::Datetime(TimeUnit::Milliseconds, None))
         .unwrap();
     let mut df = DataFrame::new(vec![
         Series::new("platform_code".into(), vec!["SALT"; n]),
-        Series::new("profile_no".into(), vec![1u32; n]),
+        Series::new("profile_no".into(), pn),
         ts,
-        Series::new("observation_no".into(), (1..=n as u32).collect::<Vec<_>>()),
+        Series::new("observation_no".into(), obs),
         Series::new("longitude".into(), vec![7.3f32; n]),
         Series::new("latitude".into(), vec![43.6f32; n]),
         Series::new("filename".into(), vec!["GL_PR_CT_SALT"; n]),
@@ -340,11 +347,98 @@ fn test_dropna_after_droppres_sees_the_downcast_alone() {
     ])
     .unwrap();
     ParquetWriter::new(std::fs::File::create(src.join("GL_PR_CT_SALT.parquet")).unwrap()).finish(&mut df).unwrap();
+}
 
-    let out = dir.path().join("dropped.parquet");
-    run_pipeline(&src, &out, &[], &["--threads", "1"], None);
-    assert_eq!(read(&out).height(), 50);
+/// Salinity valid from level `from` on.
+fn psal_from(n: usize, from: usize) -> Vec<Option<f32>> {
+    (0..n).map(|i| if i >= from { Some(35.0) } else { None }).collect()
+}
+
+/// The case column of the one cast in a profiles TSV.
+fn only_case(prefix: &Path) -> String {
+    let t = read_tsv(&PathBuf::from(format!("{}.profiles.tsv", prefix.display())));
+    assert_eq!(t.len(), 2, "one cast");
+    t[1][t[0].iter().position(|h| h == "case").unwrap()].clone()
+}
+
+/// A full cast in one record whose salinity is valid only in its upcast is
+/// kept whole: dropping the upcast would leave no salinity, and dropna would
+/// then drop the whole profile. upcast-recount decides it the same way.
+#[test]
+fn test_cast_with_salinity_only_in_the_upcast_is_kept_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let mut pres = ramp(2.0, 200.0, 50);
+    pres.extend(ramp(195.0, 5.0, 40));
+    write_salt(&src, &[(1, pres.clone(), psal_from(90, 50))]);
+
+    let (mark, drop) = (dir.path().join("rep/mark"), dir.path().join("rep/drop"));
+    let out = dir.path().join("out.parquet");
+    run_pipeline(&src, &out, &["--upcast-report", mark.to_str().unwrap()], &["--threads", "1"], Some(&drop));
+    assert_eq!(read(&out).height(), 90, "nothing dropped");
+    assert_eq!(only_case(&mark), "kept_whole");
+    assert_eq!(only_case(&drop), "kept_whole");
+    let m = read_tsv(&PathBuf::from(format!("{}.measures.tsv", mark.display())));
+    let col = |n: &str| m[0].iter().position(|h| h == n).unwrap();
+    assert_eq!(m[1][col("outcome")], "kept_whole");
+    assert_eq!((m[1][col("n_psal_down")].as_str(), m[1][col("n_psal_up")].as_str()), ("0", "40"));
+    assert_eq!((m[1][col("n_temp_down")].as_str(), m[1][col("n_temp_up")].as_str()), ("50", "40"));
+    let s = read_tsv(&PathBuf::from(format!("{}.summary.tsv", drop.display())));
+    let get = |n: &str| s[1][s[0].iter().position(|h| h == n).unwrap()].clone();
+    assert_eq!((get("n_kept_whole"), get("n_one_record"), get("n_levels_dropped")), ("1".into(), "0".into(), "0".into()));
+
     let na = dir.path().join("na.parquet");
     dispatch(&["dropna", out.to_str().unwrap(), na.to_str().unwrap()]);
-    assert_eq!(read(&na).height(), 0, "no salinity left: the profile is dropped");
+    assert_eq!(read(&na).height(), 90, "the profile keeps its salinity and survives dropna");
+
+    let re = dir.path().join("rep/re");
+    dispatch(&["upcast-recount", &format!("{}.measures.tsv", mark.display()), re.to_str().unwrap()]);
+    for ext in ["summary", "profiles", "platforms", "measures"] {
+        let a = std::fs::read_to_string(format!("{}.{ext}.tsv", mark.display())).unwrap();
+        let b = std::fs::read_to_string(format!("{}.{ext}.tsv", re.display())).unwrap();
+        assert_eq!(a, b, "{ext}");
+    }
+
+    // With one valid salinity in the downcast, the upcast is dropped as usual.
+    let src2 = dir.path().join("src2");
+    write_salt(&src2, &[(1, pres, psal_from(90, 49))]);
+    let out2 = dir.path().join("out2.parquet");
+    let drop2 = dir.path().join("rep/drop2");
+    run_pipeline(&src2, &out2, &[], &["--threads", "1"], Some(&drop2));
+    assert_eq!(read(&out2).height(), 50);
+    assert_eq!(only_case(&drop2), "one_record");
+}
+
+/// The same for a cast split over records: the up record holds the only
+/// salinity, so neither record is dropped.
+#[test]
+fn test_split_cast_with_salinity_only_in_the_up_record_is_kept_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_salt(
+        &src,
+        &[(1, ramp(2.0, 200.0, 50), vec![None; 50]), (2, ramp(198.0, 3.0, 45), vec![Some(35.0); 45])],
+    );
+    let (mark, drop) = (dir.path().join("rep/mark"), dir.path().join("rep/drop"));
+    let out = dir.path().join("out.parquet");
+    run_pipeline(&src, &out, &["--upcast-report", mark.to_str().unwrap()], &["--threads", "1"], Some(&drop));
+    assert_eq!(read(&out).height(), 95);
+    assert_eq!(only_case(&mark), "kept_whole");
+    assert_eq!(only_case(&drop), "kept_whole");
+
+    // A second down record with salinity supplies it: the split goes ahead.
+    let src2 = dir.path().join("src2");
+    write_salt(
+        &src2,
+        &[
+            (1, ramp(2.0, 200.0, 50), vec![None; 50]),
+            (2, ramp(198.0, 3.0, 45), vec![Some(35.0); 45]),
+            (3, ramp(1.0, 150.0, 30), vec![Some(35.0); 30]),
+        ],
+    );
+    let out2 = dir.path().join("out2.parquet");
+    let drop2 = dir.path().join("rep/drop2");
+    run_pipeline(&src2, &out2, &[], &["--threads", "1"], Some(&drop2));
+    assert_eq!(read(&out2).height(), 80);
+    assert_eq!(only_case(&drop2), "split_records");
 }
