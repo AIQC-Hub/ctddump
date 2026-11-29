@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.38.0] - 2026-11-29
+
 ### Added
 - Full down-and-up CTD casts keep their downcast. `concat convert` sorts each profile by pressure, which interleaved the two passes of a cast (every pressure held one value from the way down and one from the way up), so tests that compare neighbouring levels compared the two passes. The casts can only be told from the stored order, so they are now marked before the merge and dropped during cleaning:
   - `markpres` command (replaces `checkpres`): reads the per-file Parquet in stored order. `--order-report PREFIX` writes the pressure-order report `checkpres` wrote. With `<dest>`, it writes a copy of each file with four columns: `src_profile_no` and `src_observation_no` (the source record and level order, which survive the merge's renumbering), `upcast_outcome` (`trimmed`, `dropped`, `kept_down`, `kept_up_only`, `kept_whole` or `sorted`) and `is_upcast`. A full cast in one record has the levels after its deepest marked; a cast split over records of the same file, platform, time and position has its upcast records marked whole; groups of upcast records only are kept. A cast whose upcast holds its only valid temperature or salinity is kept whole (`kept_whole`), since dropping the upcast would leave the profile without that variable and `dropna` would drop it. A pass needs at least `--min-upcast-levels` levels (default 5) and a rise (or descent) of at least `--min-upcast-rise` of the record's pressure range (default 0.5) and `--min-upcast-dbar` dbar (default 5); `--upcast keep` marks nothing. `--upcast-report PREFIX` writes the casts found and the measures of every record looked at, over whole files
@@ -419,7 +421,8 @@
 
 Initial import.
 
-[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.37.2...HEAD
+[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.38.0...HEAD
+[0.38.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.37.2...v0.38.0
 [0.37.2]: https://github.com/AIQC-Hub/ctddump/compare/v0.37.1...v0.37.2
 [0.37.1]: https://github.com/AIQC-Hub/ctddump/compare/v0.37.0...v0.37.1
 [0.37.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.36.0...v0.37.0
