@@ -96,11 +96,11 @@ paths under `--report-dir` (default `report`) and `--out-dir` (default `output`)
 |---------|----------------|
 | File summary | `report/header/<stem>.yaml.tsv` |
 | Conversion | `report/convert/<stem>.parquet.tsv` |
-| Pressure order | `report/convert/checkpres/<stem>.summary.tsv` and `.platforms.tsv` |
-| Full casts | `report/convert/upcast/<stem>.summary.tsv`, `.profiles.tsv` and `.platforms.tsv` (from `concat convert --upcast-report`) |
+| Pressure order | `report/convert/checkpres/<stem>.summary.tsv` and `.platforms.tsv` (from `markpres --order-report`) |
 | Cleaning → Drop bad QC | `report/clean/dropqc/<stem>.parquet.tsv` |
-| Cleaning → Drop all-NA profiles | `report/clean/dropna/<stem>.parquet.tsv` |
 | Cleaning → Filter by region | `report/clean/filter/<stem>.parquet.tsv` |
+| Cleaning → Drop upcasts | `report/clean/droppres/<stem>.parquet.tsv`, and `<stem>.summary.tsv`, `.profiles.tsv` and `.platforms.tsv` there (from `droppres --report`), with the settings from `report/convert/upcast/<stem>.summary.tsv` (from `markpres --upcast-report`) |
+| Cleaning → Drop all-NA profiles | `report/clean/dropna/<stem>.parquet.tsv` |
 | Deduplication → Mark duplicates | `report/dedup/markdup/<stem>.parquet.tsv` **and** `output/dedup/markdup/<stem>.dups.tsv` |
 | Deduplication → Remove duplicates | `report/dedup/dedup/<stem>.parquet.tsv` |
 | Comparison | `report/compare/*.tsv` (rows whose `reference` is `<stem>`) |
@@ -118,7 +118,7 @@ used.
 The two **Deduplication** stages ran on the cleaned data, not on the original, so
 their tables carry three further columns, `Cleaned`, `% of cleaned` and
 `Deleted (cleaned)`, comparing them against the **last cleaning stage present**
-(Filter, else Drop all-NA, else Drop bad QC). When no cleaning stage ran there is
+(Drop all-NA, else Drop upcasts, else Filter, else Drop bad QC). When no cleaning stage ran there is
 nothing to compare against and the columns are omitted.
 
 When the Conversion report has the `{temp,psal,pres}_dm_{r,a,d}` columns, the
@@ -130,13 +130,13 @@ then **Unknown** for those with no data mode. Reports made before the
 less than 100%. Reports of files converted before the data-mode columns existed
 have no data-mode columns at all, and the table is omitted.
 
-The **Pressure order** section comes from [`checkpres`](./checkpres.md), run on
+The **Pressure order** section comes from [`markpres`](./markpres.md), run on
 the per-file Parquet before the merge. A first table gives the profiles checked (and
 those without any pressure, which are not), those with decreasing pressure (split into reversed and non-monotonic) as shares
 of all profiles, and the platforms and files that have any. When there are such
 profiles, a **Platforms** table lists the 10 platforms with the most, with their
 share of the platform's profiles and the dates of the first and last one. The
-full lists stay in the `checkpres` TSVs.
+full lists stay in the order-report TSVs.
 
 The **Filter by region** section carries a second table, **Bounding box**, with the
 minimum and maximum longitude and latitude of the profiles that survived the
@@ -198,8 +198,9 @@ ctddump report summary nrt_bo_bo --report-dir report --out-dir output \
   -o summary/nrt_bo_bo.html
 ```
 
-The **Full casts** section gives the settings and counts of the
-[upcast check](./concat.md#full-casts-keep-the-downcast), a breakdown by case
+The **Drop upcasts** stage gives, beside the stage counts, the settings and
+counts of the [upcast check](./markpres.md#full-casts-mark-the-upcast) in the
+cleaned data (after the QC and region filters), a breakdown by case
 (casts, records, and levels kept and dropped), the 10 casts that lost the most
 levels (file, records, time, and pressure kept, for checking by hand), and the
 10 platforms with the most levels dropped.
@@ -207,19 +208,21 @@ levels (file, records, time, and pressure kept, for checking by hand), and the
 ## `report upcast`
 
 One page on the full down-and-up casts of several products, from the files
-under `<report-dir>/convert/upcast/`. Each product is given as a stem, optionally
+under `<report-dir>/clean/droppres/` (the casts dropped from the cleaned data)
+and `<report-dir>/convert/upcast/` (`markpres`'s, over whole files). Each
+product is given as a stem, optionally
 with a label (`nrt_mo_gl="Mediterranean GL"`); a product without reports is left
 out, and so is any section whose files are absent.
 
 | Section | Source file(s) |
 |---------|----------------|
-| By product | `<stem>.summary.tsv` of each product, with a total row |
-| Settings | `sweep/L<levels>_R<rise>_D<dbar>/<stem>.summary.tsv`: the same counts at the defaults and with one setting changed at a time, written by `convert_data.sh sweep`, with how far the split count moves |
-| Casts to check | `check.tsv` (or `--check TSV`), looked up in each product's `<stem>.profiles.tsv` |
+| By product | `clean/droppres/<stem>.summary.tsv` of each product, with a total row; the settings from `convert/upcast/<stem>.summary.tsv` |
+| Settings | `convert/upcast/sweep/L<levels>_R<rise>_D<dbar>/<stem>.summary.tsv`: the counts over whole files at the defaults and with one setting changed at a time, written by `convert_data.sh sweep`, with how far the split count moves |
+| Casts to check | `convert/upcast/check.tsv` (or `--check TSV`), looked up in each product's `convert/upcast/<stem>.profiles.tsv` |
 
 The casts-to-check file is a TSV with the columns `filename` and `profile_no`,
 and optionally `stem` (look in one product only) and `expected` (free text shown
-beside the result). Each row gets what the merge did to that record: dropped or
+beside the result). Each row gets what `markpres` decided for that record: dropped or
 kept as part of a split cast, trimmed as a full cast in one record, kept as an
 upcast-only record, or not handled (sorted as before).
 
@@ -231,7 +234,7 @@ ctddump report upcast nrt_mo_mo="Mediterranean MO" nrt_mo_gl="Mediterranean GL" 
 ## `report upcast-plots`
 
 A page of the records whose outcome depends on the
-[upcast check](./concat.md#full-casts-keep-the-downcast)'s settings, to confirm
+[upcast check](./markpres.md#full-casts-mark-the-upcast)'s settings, to confirm
 them. It reads the measures of the settings sweep
 (`<report-dir>/convert/upcast/sweep/L<levels>_R<rise>_D<dbar>/<stem>.measures.tsv`,
 from `convert_data.sh sweep`). For every setting that changes one parameter from

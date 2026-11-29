@@ -27,12 +27,13 @@ Two families of source files are supported:
 | [`convert`](./commands/convert.md) | Convert a single NetCDF file to Parquet. |
 | [`batch`](./commands/batch.md) | Convert a whole directory tree to Parquet or YAML, in parallel. |
 | [`header`](./commands/header.md) | Extract a single file's metadata to YAML. |
-| [`checkpres`](./commands/checkpres.md) | Find profiles whose pressure does not increase in observation order. |
+| [`markpres`](./commands/markpres.md) | Check the pressure order of per-file Parquet, and mark the upcasts of full down-and-up casts. |
 | [`concat`](./commands/concat.md) | Merge many Parquet (or YAML) files into one. |
 | [`report`](./commands/report.md) | Summarise a Parquet or YAML file as a text report. |
 | [`filter`](./commands/filter.md) | Filter a Parquet file's profiles by a geographic bounding box. |
 | [`dropna`](./commands/dropna.md) | Drop profiles that are entirely NA in any of `temp`/`psal`/`pres`. |
 | [`dropqc`](./commands/dropqc.md) | Drop profiles flagged bad in `time_qc` or `position_qc`. |
+| [`droppres`](./commands/droppres.md) | Drop the upcast levels that `markpres` marked, and count the casts. |
 | [`markdup`](./commands/markdup.md) | Mark duplicate profiles (by date + position) with an `is_dup` column. |
 | [`dedup`](./commands/dedup.md) | Remove duplicate profiles, keeping the one with the most observations. |
 | [`compare`](./commands/compare.md) | Report how far each of two Parquet files covers the other's platforms and profiles. |

@@ -77,13 +77,14 @@ fn full_tree(root: &Path, stem: &str) -> (std::path::PathBuf, std::path::PathBuf
         &[("AR001", 95, 9500), ("AR002", 100, 10000)],
         None,
     );
+    // The stages run dropqc, filter, (droppres,) dropna.
     write_platform_tsv(
-        &rep.join("clean/dropna").join(format!("{stem}.parquet.tsv")),
-        &[("AR001", 90, 9000), ("AR002", 95, 9500)],
+        &rep.join("clean/filter").join(format!("{stem}.parquet.tsv")),
+        &[("AR001", 85, 8500)],
         None,
     );
     write_platform_tsv(
-        &rep.join("clean/filter").join(format!("{stem}.parquet.tsv")),
+        &rep.join("clean/dropna").join(format!("{stem}.parquet.tsv")),
         &[("AR001", 80, 8000)],
         None,
     );
@@ -138,8 +139,8 @@ fn markdown_has_all_sections_and_correct_percentages() {
         "## Conversion",
         "## Cleaning",
         "### Drop bad QC",
-        "### Drop all-NA profiles",
         "### Filter by region",
+        "### Drop all-NA profiles",
         "## Deduplication",
         "### Mark duplicates",
         "### Remove duplicates",
@@ -147,12 +148,13 @@ fn markdown_has_all_sections_and_correct_percentages() {
         assert!(md.contains(h), "missing heading: {h}\n{md}");
     }
 
-    // Baseline = Conversion (200 profiles / 20000 obs). Filter keeps 80 profiles.
+    // Baseline = Conversion (200 profiles / 20000 obs). Drop all-NA, the last
+    // cleaning stage, keeps 80 profiles.
     assert!(md.contains("| Profiles | 80 | 40.0% | 60.0% |"), "filter profile % wrong\n{md}");
     // Drop QC: 195/200 profiles = 97.5%.
     assert!(md.contains("| Profiles | 195 | 97.5% | 2.5% |"), "dropqc profile % wrong\n{md}");
     // Remove duplicates: 73/200 = 36.5% of original, and against the cleaned data
-    // (Filter, the last cleaning stage = 80 profiles) 73/80 = 91.25%, which formats
+    // (Drop all-NA, the last cleaning stage = 80 profiles) 73/80 = 91.25%, which formats
     // half-to-even as 91.2%.
     assert!(
         md.contains("| Profiles | 73 | 36.5% | 63.5% | 80 | 91.2% | 8.8% |"),
@@ -668,26 +670,30 @@ fn pressure_order_section_without_problems_has_no_platform_table() {
     assert!(!md.contains("**Platforms**"), "{md}");
 }
 
+/// markpres's summary (the settings) and droppres's summary and platforms.
 fn write_upcast(rep: &Path, stem: &str, mode: &str, platforms: &[(&str, u64, u64, u64, u64)]) {
-    let dir = rep.join("convert/upcast");
+    let mark = rep.join("convert/upcast");
+    let dir = rep.join("clean/droppres");
+    fs::create_dir_all(&mark).unwrap();
     fs::create_dir_all(&dir).unwrap();
     let sum = |f: fn(&(&str, u64, u64, u64, u64)) -> u64| platforms.iter().map(f).sum::<u64>();
+    let counts = format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        sum(|p| p.1),
+        sum(|p| p.2),
+        sum(|p| p.3),
+        sum(|p| p.2),
+        sum(|p| p.4),
+        platforms.len(),
+        platforms.len()
+    );
+    let head = "n_one_record\tn_split_records\tn_up_only\tn_records_dropped\tn_levels_dropped\tn_platforms\tn_files";
     fs::write(
-        dir.join(format!("{stem}.summary.tsv")),
-        format!(
-            "upcast\tmin_upcast_levels\tmin_upcast_rise\tn_one_record\tn_split_records\tn_up_only\t\
-             n_records_dropped\tn_levels_dropped\tn_platforms\tn_files\n\
-             {mode}\t5\t0.5\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            sum(|p| p.1),
-            sum(|p| p.2),
-            sum(|p| p.3),
-            sum(|p| p.2),
-            sum(|p| p.4),
-            platforms.len(),
-            platforms.len()
-        ),
+        mark.join(format!("{stem}.summary.tsv")),
+        format!("upcast\tmin_upcast_levels\tmin_upcast_rise\tmin_upcast_dbar\t{head}\n{mode}\t5\t0.5\t5\t{counts}\n"),
     )
     .unwrap();
+    fs::write(dir.join(format!("{stem}.summary.tsv")), format!("{head}\n{counts}\n")).unwrap();
     let mut s = String::from(
         "platform_code\tn_files\tn_one_record\tn_split_records\tn_up_only\tn_records_dropped\tn_levels_dropped\tfirst_date\tlast_date\n",
     );
@@ -698,17 +704,17 @@ fn write_upcast(rep: &Path, stem: &str, mode: &str, platforms: &[(&str, u64, u64
 }
 
 #[test]
-fn full_casts_section_follows_pressure_order() {
+fn drop_upcasts_stage_follows_the_region_filter() {
     let dir = tempfile::tempdir().unwrap();
     let (rep, out) = full_tree(dir.path(), "nrt_mo_gl");
     write_checkpres(&rep, "nrt_mo_gl", 0, &[]);
     write_upcast(&rep, "nrt_mo_gl", "drop", &[("FGTO", 2, 1947, 3, 1_500_000), ("FKJB", 1, 443, 0, 300_000)]);
     let md = run_summary(&rep, &out, "nrt_mo_gl", "md", &dir.path().join("s.md"));
 
-    let pres = md.find("## Pressure order").unwrap();
-    let full = md.find("## Full casts").expect("section missing");
-    let clean = md.find("## Cleaning").unwrap();
-    assert!(pres < full && full < clean, "section out of place\n{md}");
+    let filter = md.find("### Filter by region").unwrap();
+    let full = md.find("### Drop upcasts").expect("section missing");
+    let na = md.find("### Drop all-NA profiles").unwrap();
+    assert!(filter < full && full < na, "section out of place\n{md}");
     assert!(md.contains("| Upcasts | dropped |"), "{md}");
     assert!(md.contains("| Minimum levels per pass | 5 |"), "{md}");
     assert!(md.contains("| Full casts in one record | 3 |"), "{md}");
@@ -716,12 +722,13 @@ fn full_casts_section_follows_pressure_order() {
     assert!(md.contains("| Upcast levels dropped | 1,800,000 |"), "{md}");
     assert!(md.contains("| FGTO | 2 | 1,947 | 3 | 1,500,000 | 2015-10-30 | 2016-01-01 |"), "{md}");
     assert!(md.find("| FGTO |").unwrap() < md.find("| FKJB |").unwrap(), "{md}");
-    assert!(md.contains("upcast/nrt_mo_gl.platforms.tsv"), "{md}");
+    assert!(md.contains("clean/droppres/nrt_mo_gl.platforms.tsv"), "{md}");
+    assert!(md.contains("convert/upcast/nrt_mo_gl.summary.tsv"), "{md}");
     assert!(!md.contains('\u{2014}'), "em dash in output");
 }
 
 #[test]
-fn full_casts_section_in_keep_mode_shows_only_the_mode() {
+fn drop_upcasts_stage_in_keep_mode_shows_only_the_mode() {
     let dir = tempfile::tempdir().unwrap();
     let (rep, out) = full_tree(dir.path(), "nrt_mo_gl");
     write_upcast(&rep, "nrt_mo_gl", "keep", &[]);

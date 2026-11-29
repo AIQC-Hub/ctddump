@@ -1,4 +1,5 @@
-//! `concat convert --upcast`: keep the downcast of full down-and-up casts.
+//! Full down-and-up casts: `markpres` marks the upcast in the per-file Parquet,
+//! `concat convert` carries the marks through its sort, `droppres` drops them.
 //!
 //! Synthetic per-file Parquet, one case per shape: a cast split over records, a
 //! full cast in one record, heave steps, one stray level, a record stored bottom
@@ -6,20 +7,45 @@
 
 mod upcast_fixtures;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ctddump::handle_dispatch;
 
 use polars::prelude::*;
 use upcast_fixtures::*;
 
+fn with(prefix: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{}", prefix.display(), suffix))
+}
+
+const MARKS: [&str; 4] = ["src_profile_no", "src_observation_no", "upcast_outcome", "is_upcast"];
+
 #[test]
 fn test_upcast_drop_default() {
     let (dir, src) = fixtures();
     let out = dir.path().join("out.parquet");
-    let report = dir.path().join("report/upcast/test");
-    run_concat(&src, &out, &["--threads", "1", "--upcast-report", report.to_str().unwrap()]);
+    let mark_rep = dir.path().join("report/convert/upcast/test");
+    let drop_rep = dir.path().join("report/clean/droppres/test");
+    let merged = run_pipeline(
+        &src,
+        &out,
+        &["--threads", "1", "--upcast-report", mark_rep.to_str().unwrap()],
+        &["--threads", "1"],
+        Some(&drop_rep),
+    );
+
+    // The merge keeps every level, sorted, with the marks.
+    let m = read(&merged);
+    for c in MARKS {
+        assert!(m.column(c).is_ok(), "{c} missing from the merge");
+    }
+    let (p, _) = profile(&m, "SPLT", T0);
+    assert_eq!(p.len(), 396 + 847);
+
     let df = read(&out);
+    for c in MARKS {
+        assert!(df.column(c).is_err(), "{c} left after droppres");
+    }
 
     // Split cast: the downcast record alone, 396 levels, 5.5 to 330.9 dbar.
     let (p, t) = profile(&df, "SPLT", T0);
@@ -44,18 +70,16 @@ fn test_upcast_drop_default() {
         assert!(is_sorted(&p), "{pc}");
     }
 
-    // observation_no is contiguous 1..N for the trimmed profiles.
-    let full = df
-        .clone()
-        .lazy()
-        .filter(col("platform_code").eq(lit("FULL")))
-        .collect()
-        .unwrap();
-    let obs: Vec<u32> = full.column("observation_no").unwrap().u32().unwrap().into_no_null_iter().collect();
-    assert_eq!(obs, (1..=300).collect::<Vec<u32>>());
+    // observation_no is contiguous 1..N for the profiles that lost levels.
+    let obs = |pc: &str| -> Vec<u32> {
+        let d = df.clone().lazy().filter(col("platform_code").eq(lit(pc))).collect().unwrap();
+        d.column("observation_no").unwrap().u32().unwrap().into_no_null_iter().collect()
+    };
+    assert_eq!(obs("FULL"), (1..=300).collect::<Vec<u32>>());
+    assert_eq!(obs("SPLT"), (1..=396).chain(1..=100).collect::<Vec<u32>>());
 
-    // Reports.
-    let summary = read_tsv(&PathBuf::from(format!("{}.summary.tsv", report.display())));
+    // markpres's reports, over whole files, with the settings.
+    let summary = read_tsv(&with(&mark_rep, ".summary.tsv"));
     let s: std::collections::HashMap<&str, &str> =
         summary[0].iter().map(String::as_str).zip(summary[1].iter().map(String::as_str)).collect();
     assert_eq!(s["upcast"], "drop");
@@ -69,7 +93,7 @@ fn test_upcast_drop_default() {
     assert_eq!(s["n_levels_dropped"], (847 + 120 + 147).to_string());
     assert_eq!(s["n_platforms"], "4");
 
-    let profiles = read_tsv(&PathBuf::from(format!("{}.profiles.tsv", report.display())));
+    let profiles = read_tsv(&with(&mark_rep, ".profiles.tsv"));
     let h = &profiles[0];
     let idx = |name: &str| h.iter().position(|c| c == name).unwrap();
     let splt = profiles.iter().find(|r| r[idx("profile_no")] == "5048,5049").unwrap();
@@ -87,16 +111,14 @@ fn test_upcast_drop_default() {
     assert_eq!(upon[idx("profile_no")], "10,11");
     assert_eq!(upon[idx("n_dropped")], "0");
     assert_eq!(profiles.len(), 1 + 5);
-
     assert_eq!(splt[idx("pres_deepest")], "330.9");
     assert_eq!(splt[idx("rise_dbar")], format!("{:.4}", 330.9f32 as f64 - 4.3f32 as f64));
     assert_eq!(splt[idx("rise_share")], "1.0000");
-    let full = profiles.iter().find(|r| r[idx("platform_code")] == "FULL").unwrap();
     assert_eq!(full[idx("rise_dbar")], format!("{:.4}", 277.36f32 as f64 - 9.98f32 as f64));
 
-    // Measures: every record with levels after its deepest, and every record of
-    // a group with an up record.
-    let measures = read_tsv(&PathBuf::from(format!("{}.measures.tsv", report.display())));
+    // Measures: every record of a group in which some record has levels after
+    // its deepest.
+    let measures = read_tsv(&with(&mark_rep, ".measures.tsv"));
     let mh = &measures[0];
     let mi = |name: &str| mh.iter().position(|c| c == name).unwrap();
     let get = |pc: &str, pn: &str| {
@@ -125,16 +147,46 @@ fn test_upcast_drop_default() {
     assert!(shal[mi("rise_share")].starts_with("0.83"), "{shal:?}");
     assert_eq!(measures.len(), 1 + 11); // SPLT x4, FULL, HEAV, STRY, BTUP, UPON x2, SHAL
 
-    let platforms = read_tsv(&PathBuf::from(format!("{}.platforms.tsv", report.display())));
-    assert_eq!(platforms.len(), 1 + 4);
-    assert_eq!(platforms[0][0], "platform_code");
+    // droppres counts the same casts here (nothing was filtered out), from the
+    // rows it sees: the same profiles and platforms TSVs, and the counts alone
+    // in its summary.
+    for suf in [".profiles.tsv", ".platforms.tsv"] {
+        let a = std::fs::read_to_string(with(&mark_rep, suf)).unwrap();
+        let b = std::fs::read_to_string(with(&drop_rep, suf)).unwrap();
+        assert_eq!(a, b, "{suf}");
+    }
+    let ds = read_tsv(&with(&drop_rep, ".summary.tsv"));
+    assert_eq!(ds[0][0], "n_one_record");
+    assert_eq!(ds[1], summary[1][4..].to_vec());
+    assert!(!with(&drop_rep, ".measures.tsv").exists());
 }
 
 #[test]
-fn test_upcast_keep_reproduces_interleaved_sort() {
+fn test_droppres_counts_only_the_casts_it_sees() {
+    let (dir, src) = fixtures();
+    let marked = dir.path().join("marked");
+    run_markpres(&src, Some(&marked), &[]);
+    // Merge only the split-cast file, as if a filter had dropped the rest.
+    let merged = dir.path().join("merged.parquet");
+    run_concat(&marked, &merged, &["--threads", "1", "--pattern", "GL_PR_CT_SPLT*"]);
+    let out = dir.path().join("out.parquet");
+    let rep = dir.path().join("rep");
+    run_droppres(&merged, &out, Some(&rep));
+    let s = read_tsv(&with(&rep, ".summary.tsv"));
+    let get = |n: &str| s[1][s[0].iter().position(|c| c == n).unwrap()].clone();
+    assert_eq!(get("n_split_records"), "2");
+    assert_eq!(get("n_one_record"), "0");
+    assert_eq!(get("n_up_only"), "0");
+    assert_eq!(get("n_levels_dropped"), (847 + 120).to_string());
+    assert_eq!(read(&out).height(), 396 + 100);
+}
+
+#[test]
+fn test_unmarked_merge_reproduces_interleaved_sort() {
+    // concat convert alone, on unmarked files: the 0.37.2 output.
     let (dir, src) = fixtures();
     let out = dir.path().join("out.parquet");
-    run_concat(&src, &out, &["--threads", "1", "--upcast", "keep"]);
+    run_concat(&src, &out, &["--threads", "1"]);
     let df = read(&out);
     let (p, t) = profile(&df, "SPLT", T0);
     assert_eq!(p.len(), 396 + 847);
@@ -142,13 +194,24 @@ fn test_upcast_keep_reproduces_interleaved_sort() {
     assert!(t.iter().any(|&v| v >= 5_049_000.0));
     let (p, _) = profile(&df, "FULL", T0);
     assert_eq!(p.len(), 447);
+    assert!(df.column("is_upcast").is_err());
+}
+
+#[test]
+fn test_upcast_keep_marks_nothing() {
+    let (dir, src) = fixtures();
+    let out = dir.path().join("out.parquet");
+    let plain = dir.path().join("plain.parquet");
+    run_pipeline(&src, &out, &["--upcast", "keep"], &["--threads", "1"], None);
+    run_concat(&src, &plain, &["--threads", "1"]);
+    assert!(read(&out).equals_missing(&read(&plain)));
 }
 
 #[test]
 fn test_upcast_no_renumber_drops_too() {
     let (dir, src) = fixtures();
     let out = dir.path().join("out.parquet");
-    run_concat(&src, &out, &["--no-renumber"]);
+    run_pipeline(&src, &out, &[], &["--no-renumber"], None);
     let df = read(&out);
     let (p, _) = profile(&df, "SPLT", T0);
     assert_eq!(p.len(), 396);
@@ -162,28 +225,126 @@ fn test_upcast_thresholds() {
     let out = dir.path().join("out.parquet");
     // A rise of 0.99 of the span: the full cast's upcast (277 -> 10 of a 275 span)
     // falls short, so the record is sorted whole.
-    run_concat(&src, &out, &["--threads", "1", "--min-upcast-rise", "0.99"]);
+    run_pipeline(&src, &out, &["--min-upcast-rise", "0.99"], &["--threads", "1"], None);
     let (p, _) = profile(&read(&out), "FULL", T0);
     assert_eq!(p.len(), 447);
     // The shallow heave record: sorted at the 5 dbar floor, a full cast at 2.
     let (p, _) = profile(&read(&out), "SHAL", T0);
     assert_eq!(p.len(), 30);
-    run_concat(&src, &out, &["--threads", "1", "--min-upcast-dbar", "2"]);
+    run_pipeline(&src, &out, &["--min-upcast-dbar", "2"], &["--threads", "1"], None);
     let (p, _) = profile(&read(&out), "SHAL", T0);
     assert_eq!(p.len(), 20);
     // Too many levels required for the 147-level upcast.
-    run_concat(&src, &out, &["--threads", "1", "--min-upcast-levels", "200"]);
+    run_pipeline(&src, &out, &["--min-upcast-levels", "200"], &["--threads", "1"], None);
     let (p, _) = profile(&read(&out), "FULL", T0);
     assert_eq!(p.len(), 447);
 }
 
 #[test]
-fn test_upcast_rejects_bad_rise() {
+fn test_markpres_keeps_the_source_order() {
     let (dir, src) = fixtures();
-    let out = dir.path().join("out.parquet");
-    let args: Vec<String> = ["concat", "convert", "--min-upcast-rise", "1.5", src.to_str().unwrap(), out.to_str().unwrap()]
+    let marked = dir.path().join("marked");
+    run_markpres(&src, Some(&marked), &[]);
+    let df = read(&marked.join("GL_PR_CT_FULL.parquet"));
+    assert_eq!(df.height(), 447);
+    let obs: Vec<u32> = df.column("src_observation_no").unwrap().u32().unwrap().into_no_null_iter().collect();
+    assert_eq!(obs, (1..=447).collect::<Vec<u32>>());
+    let up: Vec<bool> = df.column("is_upcast").unwrap().bool().unwrap().into_no_null_iter().collect();
+    assert_eq!(up.iter().filter(|&&u| u).count(), 147);
+    assert!(up[300..].iter().all(|&u| u) && up[..300].iter().all(|&u| !u));
+    let oc = df.column("upcast_outcome").unwrap().str().unwrap();
+    assert!(oc.into_no_null_iter().all(|o| o == "trimmed"));
+
+    // After the merge, the stored order can be rebuilt from the two src columns.
+    let merged = dir.path().join("merged.parquet");
+    run_concat(&marked, &merged, &["--threads", "1"]);
+    let m = read(&merged)
+        .lazy()
+        .filter(col("platform_code").eq(lit("SPLT")).and(col("src_profile_no").eq(lit(5049u32))))
+        .sort(["src_observation_no"], Default::default())
+        .collect()
+        .unwrap();
+    let p: Vec<f32> = m.column("pres").unwrap().f32().unwrap().into_no_null_iter().collect();
+    assert_eq!(p.len(), 847);
+    assert!(p.windows(2).all(|w| w[0] >= w[1]), "upcast record back in stored order");
+}
+
+#[test]
+fn test_markpres_refuses_marked_input_and_dest_inside_src() {
+    let (dir, src) = fixtures();
+    let marked = dir.path().join("marked");
+    run_markpres(&src, Some(&marked), &[]);
+    let args = |a: &[&Path]| -> Vec<String> {
+        let mut v = vec!["markpres".to_string()];
+        v.extend(a.iter().map(|p| p.to_str().unwrap().to_string()));
+        v
+    };
+    let err = handle_dispatch(&args(&[&marked, &dir.path().join("again")])).unwrap_err().to_string();
+    assert!(err.contains("marked before"), "{err}");
+    let err = handle_dispatch(&args(&[&src, &src.join("marked")])).unwrap_err().to_string();
+    assert!(err.contains("must not be inside"), "{err}");
+    let err = handle_dispatch(&args(&[&src])).unwrap_err().to_string();
+    assert!(err.contains("Nothing to write"), "{err}");
+}
+
+#[test]
+fn test_droppres_refuses_unmarked_input() {
+    let (dir, src) = fixtures();
+    let merged = dir.path().join("merged.parquet");
+    run_concat(&src, &merged, &["--threads", "1"]);
+    let args: Vec<String> = ["droppres", merged.to_str().unwrap(), dir.path().join("o.parquet").to_str().unwrap()]
         .iter()
         .map(|s| s.to_string())
         .collect();
+    let err = handle_dispatch(&args).unwrap_err().to_string();
+    assert!(err.contains("run markpres"), "{err}");
+}
+
+#[test]
+fn test_upcast_rejects_bad_rise() {
+    let (dir, src) = fixtures();
+    let args: Vec<String> =
+        ["markpres", "--min-upcast-rise", "1.5", src.to_str().unwrap(), dir.path().join("m").to_str().unwrap()]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
     assert!(handle_dispatch(&args).is_err());
+}
+
+/// droppres runs before dropna, because dropna judges a whole profile: a
+/// profile whose only salinity is in its upcast has none once droppres is done,
+/// and only a dropna after droppres sees that.
+#[test]
+fn test_dropna_after_droppres_sees_the_downcast_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let mut pres = ramp(2.0, 200.0, 50);
+    pres.extend(ramp(195.0, 5.0, 40));
+    let n = pres.len();
+    let psal: Vec<Option<f32>> = (0..n).map(|i| if i >= 50 { Some(35.0) } else { None }).collect();
+    let ts = Series::new("profile_timestamp".into(), vec![T0; n])
+        .cast(&DataType::Datetime(TimeUnit::Milliseconds, None))
+        .unwrap();
+    let mut df = DataFrame::new(vec![
+        Series::new("platform_code".into(), vec!["SALT"; n]),
+        Series::new("profile_no".into(), vec![1u32; n]),
+        ts,
+        Series::new("observation_no".into(), (1..=n as u32).collect::<Vec<_>>()),
+        Series::new("longitude".into(), vec![7.3f32; n]),
+        Series::new("latitude".into(), vec![43.6f32; n]),
+        Series::new("filename".into(), vec!["GL_PR_CT_SALT"; n]),
+        Series::new("temp".into(), vec![14.0f32; n]),
+        Series::new("psal".into(), psal),
+        Series::new("pres".into(), pres),
+    ])
+    .unwrap();
+    ParquetWriter::new(std::fs::File::create(src.join("GL_PR_CT_SALT.parquet")).unwrap()).finish(&mut df).unwrap();
+
+    let out = dir.path().join("dropped.parquet");
+    run_pipeline(&src, &out, &[], &["--threads", "1"], None);
+    assert_eq!(read(&out).height(), 50);
+    let na = dir.path().join("na.parquet");
+    dispatch(&["dropna", out.to_str().unwrap(), na.to_str().unwrap()]);
+    assert_eq!(read(&na).height(), 0, "no salinity left: the profile is dropped");
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# summary_data.sh — build a per-unit summary page (Markdown or HTML) from the TSV
+# summary_data.sh: build a per-unit summary page (Markdown or HTML) from the TSV
 # reports produced by convert_data.sh / clean_data.sh / dedup_data.sh /
 # compare_data.sh, for the Arctic, Baltic, and Mediterranean seas. One page per
 # (region, product) unit, the same stems the other scripts use (e.g. nrt_ar_ar,
@@ -167,8 +167,10 @@ has_any_report() {  # <stem>
     "$REPORT/convert/checkpres/$s.summary.tsv" \
     "$REPORT/convert/upcast/$s.summary.tsv" \
     "$REPORT/clean/dropqc/$s.parquet.tsv" \
-    "$REPORT/clean/dropna/$s.parquet.tsv" \
     "$REPORT/clean/filter/$s.parquet.tsv" \
+    "$REPORT/clean/droppres/$s.parquet.tsv" \
+    "$REPORT/clean/droppres/$s.summary.tsv" \
+    "$REPORT/clean/dropna/$s.parquet.tsv" \
     "$REPORT/dedup/markdup/$s.parquet.tsv" \
     "$REPORT/dedup/dedup/$s.parquet.tsv"; do
     [[ -f "$f" ]] && return 0
@@ -194,8 +196,9 @@ do_summary() {  # <stem>
 
 # ---- Cross-product pages -------------------------------------------------
 # One page on the full down-and-up casts of every selected product that has
-# upcast reports ($REPORT/convert/upcast/), with the settings sweep and the casts
-# to check (check.tsv) when present. Skipped when no product has them. When the
+# upcast reports: the casts droppres dropped from the cleaned data
+# ($REPORT/clean/droppres/), and from markpres ($REPORT/convert/upcast/) the
+# settings, the sweep and the casts to check (check.tsv) when present. Skipped when no product has them. When the
 # settings sweep exists (convert_data.sh sweep), a second page plots the records
 # whose outcome changes with the setting, reading their pressures from the
 # per-file Parquet under $OUT/convert/<region>/<product>/.
@@ -212,7 +215,8 @@ do_upcast_page() {  # <region...>
   local r s
   for r in "$@"; do
     for s in $(stems_for "$r"); do
-      [[ -f "$REPORT/convert/upcast/$s.summary.tsv" ]] && args+=("$s=$(title_for "$s")")
+      [[ -f "$REPORT/clean/droppres/$s.summary.tsv" || -f "$REPORT/convert/upcast/$s.summary.tsv" ]] \
+        && args+=("$s=$(title_for "$s")")
     done
   done
   if [[ ${#args[@]} -eq 0 ]]; then log "skip upcast page (no upcast reports)"; return 0; fi

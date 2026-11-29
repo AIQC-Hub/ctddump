@@ -1,4 +1,4 @@
-//! `checkpres`: profiles whose pressure decreases in observation order.
+//! `markpres --order-report`: profiles whose pressure decreases in observation order.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -38,11 +38,10 @@ fn write_file(path: &Path, rows: &[Row]) {
 }
 
 fn run(extra: &[&str], src: &Path, prefix: &Path) {
-    let mut args: Vec<String> = vec!["checkpres".into()];
+    let mut args: Vec<String> = vec!["markpres".into(), "--order-report".into(), prefix.to_str().unwrap().into()];
     args.extend(extra.iter().map(|s| s.to_string()));
     args.push(src.to_str().unwrap().into());
-    args.push(prefix.to_str().unwrap().into());
-    handle_dispatch(&args).expect("checkpres should succeed");
+    handle_dispatch(&args).expect("markpres should succeed");
 }
 
 /// Read a TSV into one map per data row, keyed by the header.
@@ -223,7 +222,7 @@ fn missing_pres_column_is_an_error() {
     let mut df = df!("platform_code" => ["A"], "profile_no" => [1u32]).unwrap();
     ParquetWriter::new(std::fs::File::create(dir.path().join("x.parquet")).unwrap()).finish(&mut df).unwrap();
     let args: Vec<String> =
-        ["checkpres", dir.path().to_str().unwrap(), dir.path().join("o").to_str().unwrap()].iter().map(|s| s.to_string()).collect();
+        ["markpres", "--order-report", dir.path().join("o").to_str().unwrap(), dir.path().to_str().unwrap()].iter().map(|s| s.to_string()).collect();
     let err = handle_dispatch(&args).unwrap_err().to_string();
     assert!(err.contains("missing column `pres`"), "{err}");
 }
@@ -231,7 +230,7 @@ fn missing_pres_column_is_an_error() {
 #[test]
 fn negative_min_drop_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
-    let args: Vec<String> = ["checkpres", "--min-drop=-1", dir.path().to_str().unwrap(), dir.path().join("o").to_str().unwrap()]
+    let args: Vec<String> = ["markpres", "--min-drop=-1", "--order-report", dir.path().join("o").to_str().unwrap(), dir.path().to_str().unwrap()]
         .iter()
         .map(|s| s.to_string())
         .collect();

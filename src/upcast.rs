@@ -1,10 +1,12 @@
-//! Keep the downcast of full down-and-up CTD casts (`concat convert --upcast`).
+//! Find the full down-and-up CTD casts and mark their upcasts (`markpres`).
 //!
 //! `concat convert` joins the records of one platform, time and position into one
 //! profile and sorts it by pressure. For a full cast, a downcast to depth and an
-//! upcast back to the surface, that sort interleaves the two passes. This module
-//! runs before the sort and drops the upcast, so the profile is the downcast
-//! alone. Everything else is left for the sort as before.
+//! upcast back to the surface, that sort interleaves the two passes. The casts can
+//! only be found in the stored order, so `markpres` finds them in the per-file
+//! Parquet and marks every row ([`mark`], [`MARK_COLUMNS`]); the merge carries the
+//! marks through its sort, and `droppres` drops the marked rows later, after the
+//! region and QC filters, so its counts describe the data that is kept.
 //!
 //! A **record** is one `(filename, platform_code, profile_no)` of the per-file
 //! input, read in stored row order. A **group** is the set of records that share
@@ -53,12 +55,12 @@ use std::path::{Path, PathBuf};
 use chrono::DateTime;
 use polars::prelude::*;
 
-/// What `concat convert` does with the upcast of a full cast.
+/// What `markpres` does with the upcast of a full cast.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum UpcastMode {
-    /// Keep the downcast, drop the upcast (default).
+    /// Mark the upcast to be dropped, keeping the downcast (default).
     Drop,
-    /// Keep both passes and sort them together by pressure (ctddump <= 0.37.2).
+    /// Mark nothing: both passes are kept and sorted together (ctddump <= 0.37.2).
     Keep,
 }
 
@@ -317,6 +319,12 @@ impl Outcome {
             Outcome::KeptUpOnly => "kept_up_only",
         }
     }
+
+    pub fn parse(s: &str) -> Option<Outcome> {
+        [Outcome::Sorted, Outcome::Trimmed, Outcome::Dropped, Outcome::KeptDown, Outcome::KeptUpOnly]
+            .into_iter()
+            .find(|o| o.as_str() == s)
+    }
 }
 
 /// The measures of one record the step looked at, for the measures TSV.
@@ -503,15 +511,35 @@ pub fn report_group(meta: &GroupMeta, recs: &[RecInfo], outcomes: &[Outcome], ca
     });
 }
 
-/// Detect full casts in `df` (one or more whole platforms, rows in stored order)
-/// and drop their upcasts. Returns the filtered frame, one [`CastRow`] per
-/// handled cast and one [`MeasureRow`] per record looked at. With
-/// [`UpcastMode::Keep`], returns `df` unchanged and nothing found.
-pub fn apply(df: DataFrame, cfg: &UpcastConfig) -> Result<(DataFrame, Found), Box<dyn Error>> {
-    if cfg.mode == UpcastMode::Keep || df.height() == 0 {
-        return Ok((df, Found::default()));
-    }
+/// The columns `markpres` adds to every row and `droppres` removes.
+pub const COL_SRC_PROFILE_NO: &str = "src_profile_no";
+pub const COL_SRC_OBSERVATION_NO: &str = "src_observation_no";
+pub const COL_OUTCOME: &str = "upcast_outcome";
+pub const COL_IS_UPCAST: &str = "is_upcast";
+pub const MARK_COLUMNS: [&str; 4] = [COL_SRC_PROFILE_NO, COL_SRC_OBSERVATION_NO, COL_OUTCOME, COL_IS_UPCAST];
+
+/// Per-row marks for one frame, in its row order.
+#[derive(Debug, Default)]
+pub struct Marks {
+    /// The level is to be dropped: after the deepest level of a trimmed record,
+    /// or any level of a dropped record.
+    pub is_upcast: Vec<bool>,
+    /// The outcome of the row's record.
+    pub outcome: Vec<Outcome>,
+}
+
+/// Detect full casts in `df` (rows in stored order; whole files, so every record
+/// of a group is present) and mark them. `df` needs `platform_code`,
+/// `profile_no`, `profile_timestamp`, `longitude`, `latitude` and `pres`, and
+/// optionally `filename`. Returns the per-row marks, one [`CastRow`] per handled
+/// cast and one [`MeasureRow`] per record looked at. With [`UpcastMode::Keep`],
+/// nothing is marked and nothing found.
+pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dyn Error>> {
     let h = df.height();
+    let mut marks = Marks { is_upcast: vec![false; h], outcome: vec![Outcome::Sorted; h] };
+    if cfg.mode == UpcastMode::Keep || h == 0 {
+        return Ok((marks, Found::default()));
+    }
     let fname_s = match df.column("filename") {
         Ok(c) => c.cast(&DataType::String)?,
         Err(_) => Series::new("filename".into(), vec![""; h]),
@@ -561,7 +589,6 @@ pub fn apply(df: DataFrame, cfg: &UpcastConfig) -> Result<(DataFrame, Found), Bo
         groups[at.0].1[at.1].rows.push(i);
     }
 
-    let mut keep = vec![true; h];
     let mut found = Found::default();
     for ((f, p, t, lo, la), records) in &groups {
         // Measure each record; `cut` is the row of its deepest level.
@@ -576,17 +603,19 @@ pub fn apply(df: DataFrame, cfg: &UpcastConfig) -> Result<(DataFrame, Found), Bo
             let vals: Vec<f32> = finite.iter().map(|&(_, v)| v).collect();
             let m = measure(&vals, cfg);
             let cut = m.map(|m| finite[m.k].0);
-            // Every stored row after the deepest level (missing pressures there
-            // too, when they were kept).
+            // Every stored row after the deepest level (missing pressures there too).
             let n_rows_after = cut.map_or(0, |c| rec.rows.iter().filter(|&&r| r > c).count());
             recs.push(RecInfo { profile_no: rec.profile_no, n_obs: rec.rows.len(), n_rows_after, m });
             cuts.push(cut);
         }
         let (outcomes, case) = decide(&mut recs, cfg);
         for ((rec, o), cut) in records.iter().zip(&outcomes).zip(&cuts) {
+            for &r in &rec.rows {
+                marks.outcome[r] = *o;
+            }
             match (o, cut) {
-                (Outcome::Trimmed, Some(c)) => rec.rows.iter().filter(|&&r| r > *c).for_each(|&r| keep[r] = false),
-                (Outcome::Dropped, _) => rec.rows.iter().for_each(|&r| keep[r] = false),
+                (Outcome::Trimmed, Some(c)) => rec.rows.iter().filter(|&&r| r > *c).for_each(|&r| marks.is_upcast[r] = true),
+                (Outcome::Dropped, _) => rec.rows.iter().for_each(|&r| marks.is_upcast[r] = true),
                 _ => {}
             }
         }
@@ -599,12 +628,7 @@ pub fn apply(df: DataFrame, cfg: &UpcastConfig) -> Result<(DataFrame, Found), Bo
         };
         report_group(&meta, &recs, &outcomes, case, &mut found);
     }
-
-    if keep.iter().all(|&k| k) {
-        return Ok((df, found));
-    }
-    let mask = BooleanChunked::from_slice("keep".into(), &keep);
-    Ok((df.filter(&mask)?, found))
+    Ok((marks, found))
 }
 
 /// The columns [`recount`] needs from a measures TSV.
@@ -615,12 +639,12 @@ const RECOUNT_COLUMNS: [&str; 17] = [
 ];
 
 /// Decide the records of a measures TSV (`<prefix>.measures.tsv`, written by
-/// `concat convert --upcast-report`) again at `cfg`, without merging again.
+/// `markpres --upcast-report`) again at `cfg`, without marking again.
 ///
 /// The measures do not depend on the settings, and the TSV holds every record
 /// of every group that could be handled at some setting, so the result is the
-/// same as a merge at `cfg` would report. Only the settings change: the TSV
-/// must come from a merge with `--upcast drop`.
+/// same as `markpres` at `cfg` would report. Only the settings change: the TSV
+/// must come from `markpres` with `--upcast drop`.
 pub fn recount(measures_tsv: &Path, cfg: &UpcastConfig) -> Result<Found, Box<dyn Error>> {
     let text = std::fs::read_to_string(measures_tsv)
         .map_err(|e| format!("Cannot read {}: {}", measures_tsv.display(), e))?;
@@ -630,8 +654,8 @@ pub fn recount(measures_tsv: &Path, cfg: &UpcastConfig) -> Result<Found, Box<dyn
     for (slot, name) in idx.iter_mut().zip(RECOUNT_COLUMNS) {
         *slot = header.iter().position(|h| *h == name).ok_or_else(|| {
             format!(
-                "{} has no `{}` column: it was written by an older ctddump. Run concat convert \
-                 --upcast-report again with this version to write measures that can be recounted.",
+                "{} has no `{}` column: it was written by an older ctddump. Run markpres \
+                 --upcast-report with this version to write measures that can be recounted.",
                 measures_tsv.display(),
                 name
             )
@@ -760,10 +784,18 @@ fn fmt_f(v: f64) -> String {
     if v.is_finite() { format!("{v:.4}") } else { String::new() }
 }
 
-/// Write `<prefix>.summary.tsv`, `.profiles.tsv`, `.platforms.tsv` and
-/// `.measures.tsv`. The rows may be in any order; casts are written sorted by
-/// platform, file, time and first record, measures by platform, file and record.
-pub fn write_reports(prefix: &Path, cfg: &UpcastConfig, found: &mut Found) -> Result<(), Box<dyn Error>> {
+/// Write `<prefix>.summary.tsv`, `.profiles.tsv`, `.platforms.tsv` and, with
+/// `measures`, `.measures.tsv`. The rows may be in any order; casts are written
+/// sorted by platform, file, time and first record, measures by platform, file
+/// and record. With `cfg`, the summary starts with the settings (`markpres`,
+/// `upcast-recount`); without, it holds the counts only (`droppres`, which
+/// counts what the marks say and does not know the settings).
+pub fn write_reports(
+    prefix: &Path,
+    cfg: Option<&UpcastConfig>,
+    found: &mut Found,
+    measures: bool,
+) -> Result<(), Box<dyn Error>> {
     let rows = &mut found.casts;
     if let Some(parent) = prefix.parent() {
         if !parent.as_os_str().is_empty() {
@@ -805,46 +837,9 @@ pub fn write_reports(prefix: &Path, cfg: &UpcastConfig, found: &mut Found) -> Re
     }
     f.flush()?;
 
-    let ms = &mut found.measures;
-    ms.sort_by(|a, b| (&a.platform_code, &a.filename, a.profile_no).cmp(&(&b.platform_code, &b.filename, b.profile_no)));
-    let mut f = create(&with_suffix(prefix, ".measures.tsv"))?;
-    writeln!(
-        f,
-        "filename\tplatform_code\tprofile_no\tprofile_timestamp\tlongitude\tlatitude\tn_obs\tn_pres\t\
-         pres_first\tpres_last\tpres_min\tpres_max\tdeepest_index\tn_after\tdescent_dbar\tdescent_share\t\
-         rise_dbar\trise_share\tclass\toutcome\tpres_min_before\tpres_min_after\tn_rows_after"
-    )?;
-    for r in ms.iter() {
-        let m = &r.m;
-        writeln!(
-            f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            r.filename,
-            r.platform_code,
-            r.profile_no,
-            fmt_ts(r.ts_ms),
-            r.lon,
-            r.lat,
-            r.n_obs,
-            m.n,
-            m.first,
-            m.last,
-            m.min,
-            m.max,
-            m.k,
-            m.n_after,
-            fmt_f(m.descent),
-            fmt_f(m.descent_share()),
-            fmt_f(m.rise),
-            fmt_f(m.rise_share()),
-            m.class(),
-            r.outcome.as_str(),
-            m.min_before.map(|v| v.to_string()).unwrap_or_default(),
-            m.min_after.map(|v| v.to_string()).unwrap_or_default(),
-            r.n_rows_after,
-        )?;
+    if measures {
+        write_measures(prefix, &mut found.measures)?;
     }
-    f.flush()?;
     let rows = &found.casts;
 
     let mut plats: BTreeMap<String, PlatAgg> = BTreeMap::new();
@@ -888,18 +883,19 @@ pub fn write_reports(prefix: &Path, cfg: &UpcastConfig, found: &mut Found) -> Re
     let count = |c: CastCase| rows.iter().filter(|r| r.case == c).count();
     let files: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.filename.as_str()).collect();
     let mut f = create(&with_suffix(prefix, ".summary.tsv"))?;
+    if cfg.is_some() {
+        write!(f, "upcast\tmin_upcast_levels\tmin_upcast_rise\tmin_upcast_dbar\t")?;
+    }
     writeln!(
         f,
-        "upcast\tmin_upcast_levels\tmin_upcast_rise\tmin_upcast_dbar\tn_one_record\tn_split_records\tn_up_only\t\
-         n_records_dropped\tn_levels_dropped\tn_platforms\tn_files"
+        "n_one_record\tn_split_records\tn_up_only\tn_records_dropped\tn_levels_dropped\tn_platforms\tn_files"
     )?;
+    if let Some(cfg) = cfg {
+        write!(f, "{}\t{}\t{}\t{}\t", cfg.mode.as_str(), cfg.min_levels, cfg.min_rise, cfg.min_dbar)?;
+    }
     writeln!(
         f,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-        cfg.mode.as_str(),
-        cfg.min_levels,
-        cfg.min_rise,
-        cfg.min_dbar,
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
         count(CastCase::OneRecord),
         count(CastCase::SplitRecords),
         count(CastCase::UpOnly),
@@ -908,6 +904,50 @@ pub fn write_reports(prefix: &Path, cfg: &UpcastConfig, found: &mut Found) -> Re
         plats.len(),
         files.len(),
     )?;
+    f.flush()?;
+    Ok(())
+}
+
+/// Write `<prefix>.measures.tsv`, sorted by platform, file and record.
+fn write_measures(prefix: &Path, ms: &mut [MeasureRow]) -> Result<(), Box<dyn Error>> {
+    ms.sort_by(|a, b| (&a.platform_code, &a.filename, a.profile_no).cmp(&(&b.platform_code, &b.filename, b.profile_no)));
+    let mut f = create(&with_suffix(prefix, ".measures.tsv"))?;
+    writeln!(
+        f,
+        "filename\tplatform_code\tprofile_no\tprofile_timestamp\tlongitude\tlatitude\tn_obs\tn_pres\t\
+         pres_first\tpres_last\tpres_min\tpres_max\tdeepest_index\tn_after\tdescent_dbar\tdescent_share\t\
+         rise_dbar\trise_share\tclass\toutcome\tpres_min_before\tpres_min_after\tn_rows_after"
+    )?;
+    for r in ms.iter() {
+        let m = &r.m;
+        writeln!(
+            f,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.filename,
+            r.platform_code,
+            r.profile_no,
+            fmt_ts(r.ts_ms),
+            r.lon,
+            r.lat,
+            r.n_obs,
+            m.n,
+            m.first,
+            m.last,
+            m.min,
+            m.max,
+            m.k,
+            m.n_after,
+            fmt_f(m.descent),
+            fmt_f(m.descent_share()),
+            fmt_f(m.rise),
+            fmt_f(m.rise_share()),
+            m.class(),
+            r.outcome.as_str(),
+            m.min_before.map(|v| v.to_string()).unwrap_or_default(),
+            m.min_after.map(|v| v.to_string()).unwrap_or_default(),
+            r.n_rows_after,
+        )?;
+    }
     f.flush()?;
     Ok(())
 }

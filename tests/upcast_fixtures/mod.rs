@@ -1,4 +1,4 @@
-//! Shared synthetic fixtures for the `concat convert --upcast` tests.
+//! Shared synthetic fixtures for the upcast tests (`markpres`, `droppres`).
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -66,6 +66,48 @@ pub fn run_concat(src: &Path, out: &Path, extra: &[&str]) {
     args.push(src.to_str().unwrap().into());
     args.push(out.to_str().unwrap().into());
     handle_dispatch(&args).unwrap();
+}
+
+pub fn dispatch(args: &[&str]) {
+    let v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    handle_dispatch(&v).unwrap();
+}
+
+/// `markpres [extra] <src> [dest]`.
+pub fn run_markpres(src: &Path, dest: Option<&Path>, extra: &[&str]) {
+    let mut args: Vec<String> = vec!["markpres".into()];
+    args.extend(extra.iter().map(|s| s.to_string()));
+    args.push(src.to_str().unwrap().into());
+    if let Some(d) = dest {
+        args.push(d.to_str().unwrap().into());
+    }
+    handle_dispatch(&args).unwrap();
+}
+
+/// `droppres [--report <report>] <src> <dest>`.
+pub fn run_droppres(src: &Path, dest: &Path, report: Option<&Path>) {
+    let mut args: Vec<String> = vec!["droppres".into()];
+    if let Some(r) = report {
+        args.push("--report".into());
+        args.push(r.to_str().unwrap().into());
+    }
+    args.push(src.to_str().unwrap().into());
+    args.push(dest.to_str().unwrap().into());
+    handle_dispatch(&args).unwrap();
+}
+
+/// markpres, concat convert, droppres: the marked copies and the merge go to a
+/// work directory beside `out`. Returns the merged (still marked) file.
+pub fn run_pipeline(src: &Path, out: &Path, mark: &[&str], concat: &[&str], report: Option<&Path>) -> PathBuf {
+    let stem = out.file_stem().unwrap().to_str().unwrap();
+    let work = out.with_file_name(format!("{stem}-work"));
+    let marked = work.join("marked");
+    let merged = work.join("merged.parquet");
+    let _ = std::fs::remove_dir_all(&work);
+    run_markpres(src, Some(&marked), mark);
+    run_concat(&marked, &merged, concat);
+    run_droppres(&merged, out, report);
+    merged
 }
 
 pub fn read(path: &Path) -> DataFrame {

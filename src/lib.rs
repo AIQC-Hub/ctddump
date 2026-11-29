@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use clap::Parser;
 
 pub mod batch;
-pub mod checkpres;
 pub mod cli;
 pub mod compare;
 pub mod concat;
@@ -12,10 +11,12 @@ pub mod convert;
 pub mod dedup;
 pub mod dropna;
 pub mod dropqc;
+pub mod droppres;
 pub mod dupkey;
 pub mod filter;
 pub mod header;
 pub mod markdup;
+pub mod markpres;
 pub mod report;
 pub mod sqlite;
 pub mod upcast;
@@ -41,10 +42,45 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
         Commands::Convert { format } => dispatch_convert(format),
         Commands::Batch { subcommand } => dispatch_batch(subcommand),
         Commands::Header { format } => dispatch_header(format),
-        Commands::Checkpres { pattern, min_drop, pres_qc, threads, src, out_prefix } => {
-            let opts = checkpres::Opts { pattern, min_drop, pres_qc, threads };
-            checkpres::run(&src, &out_prefix, &opts)?;
-            Ok(Config { module: "checkpres".to_string(), target: "parquet".to_string(), args: vec![] })
+        Commands::Markpres {
+            pattern, min_drop, pres_qc, threads, upcast, min_upcast_levels, min_upcast_rise, min_upcast_dbar,
+            order_report, upcast_report, src, dest,
+        } => {
+            check_upcast_settings(min_upcast_rise, min_upcast_dbar)?;
+            let opts = markpres::Opts {
+                pattern,
+                min_drop,
+                pres_qc,
+                threads,
+                upcast: upcast::UpcastConfig {
+                    mode: upcast,
+                    min_levels: min_upcast_levels,
+                    min_rise: min_upcast_rise,
+                    min_dbar: min_upcast_dbar,
+                },
+                order_report,
+                upcast_report,
+            };
+            markpres::run(&src, dest.as_deref(), &opts)?;
+            Ok(Config { module: "markpres".to_string(), target: "parquet".to_string(), args: vec![] })
+        }
+        Commands::Droppres { report, src, dest } => {
+            droppres::run(&src, &dest, report.as_deref())?;
+            Ok(Config { module: "droppres".to_string(), target: "parquet".to_string(), args: vec![] })
+        }
+        Commands::UpcastRecount { measures, prefix, min_upcast_levels, min_upcast_rise, min_upcast_dbar } => {
+            check_upcast_settings(min_upcast_rise, min_upcast_dbar)?;
+            let cfg = upcast::UpcastConfig {
+                mode: upcast::UpcastMode::Drop,
+                min_levels: min_upcast_levels,
+                min_rise: min_upcast_rise,
+                min_dbar: min_upcast_dbar,
+            };
+            let mut found = upcast::recount(&measures, &cfg)?;
+            let dropped: u64 = found.casts.iter().map(|c| c.n_dropped).sum();
+            eprintln!("Upcasts: {} cast(s) marked, {} level(s) to drop.", found.casts.len(), dropped);
+            upcast::write_reports(&prefix, Some(&cfg), &mut found, true)?;
+            Ok(Config { module: "upcast-recount".to_string(), target: "tsv".to_string(), args: vec![] })
         }
         Commands::Concat { subcommand } => dispatch_concat(subcommand),
         Commands::Report { subcommand } => dispatch_report(subcommand),
@@ -285,40 +321,15 @@ fn check_upcast_settings(min_upcast_rise: f64, min_upcast_dbar: f64) -> Result<(
 
 fn dispatch_concat(subcommand: ConcatSubcommand) -> Result<Config, Box<dyn Error>> {
     match subcommand {
-        ConcatSubcommand::Convert {
-            src_dir, output, pattern, no_renumber, no_pres_sort, keep_na_pres, threads,
-            upcast, min_upcast_levels, min_upcast_rise, min_upcast_dbar, upcast_report,
-        } => {
-            check_upcast_settings(min_upcast_rise, min_upcast_dbar)?;
+        ConcatSubcommand::Convert { src_dir, output, pattern, no_renumber, no_pres_sort, keep_na_pres, threads } => {
             let mut config = ConcatConfig::default();
             if let Some(p) = pattern { config.pattern = p; }
             if no_renumber { config.renumber = false; }
             if no_pres_sort { config.sort_by_pres = false; }
             if keep_na_pres { config.drop_na_pres = false; }
             config.threads = threads;
-            config.upcast = upcast::UpcastConfig {
-                mode: upcast,
-                min_levels: min_upcast_levels,
-                min_rise: min_upcast_rise,
-                min_dbar: min_upcast_dbar,
-            };
-            config.upcast_report = upcast_report;
             concat::run_concat_parquet(&src_dir, &output, &config)?;
             Ok(Config { module: "concat".to_string(), target: "convert".to_string(), args: vec![] })
-        }
-        ConcatSubcommand::UpcastRecount { measures, prefix, min_upcast_levels, min_upcast_rise, min_upcast_dbar } => {
-            check_upcast_settings(min_upcast_rise, min_upcast_dbar)?;
-            let cfg = upcast::UpcastConfig {
-                mode: upcast::UpcastMode::Drop,
-                min_levels: min_upcast_levels,
-                min_rise: min_upcast_rise,
-                min_dbar: min_upcast_dbar,
-            };
-            let mut found = upcast::recount(&measures, &cfg)?;
-            let dropped: u64 = found.casts.iter().map(|c| c.n_dropped).sum();
-            eprintln!("Upcasts: {} cast(s) handled, {} level(s) dropped.", found.casts.len(), dropped);
-            upcast::write_reports(&prefix, &cfg, &mut found)?;
-            Ok(Config { module: "concat".to_string(), target: "upcast-recount".to_string(), args: vec![] })
         }
         ConcatSubcommand::Header { src_dir, output, pattern } => {
             let effective_pattern = pattern.as_deref().unwrap_or("*.yaml");

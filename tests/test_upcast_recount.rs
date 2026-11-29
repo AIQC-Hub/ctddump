@@ -1,5 +1,5 @@
-//! `concat upcast-recount`: the reports it derives from one merge's measures TSV
-//! must be the same, byte for byte, as a full merge at each setting writes.
+//! `upcast-recount`: the reports it derives from markpres's measures TSV must be
+//! the same, byte for byte, as markpres writes at each setting.
 
 mod upcast_fixtures;
 
@@ -40,7 +40,7 @@ fn sources() -> (tempfile::TempDir, PathBuf) {
 
 fn recount(measures: &Path, prefix: &Path, l: &str, r: &str, d: &str) {
     let args: Vec<String> = [
-        "concat", "upcast-recount",
+        "upcast-recount",
         measures.to_str().unwrap(), prefix.to_str().unwrap(),
         "--min-upcast-levels", l, "--min-upcast-rise", r, "--min-upcast-dbar", d,
     ]
@@ -50,19 +50,18 @@ fn recount(measures: &Path, prefix: &Path, l: &str, r: &str, d: &str) {
     handle_dispatch(&args).unwrap();
 }
 
-fn check_matches_full_merge(extra: &[&str]) {
+#[test]
+fn recount_matches_markpres() {
     let (guard, src) = sources();
     let root = guard.path();
-    let out = root.join("out.parquet");
     let s = |p: &Path| p.to_str().unwrap().to_string();
 
     let base = root.join("default/merge");
-    let mut args = vec!["--threads", "1"];
-    args.extend_from_slice(extra);
+    let args = vec!["--threads", "1"];
     let base_s = s(&base);
     let mut a = args.clone();
     a.extend_from_slice(&["--upcast-report", &base_s]);
-    run_concat(&src, &out, &a);
+    run_markpres(&src, None, &a);
     let measures = with(&base, ".measures.tsv");
 
     let settings = [
@@ -77,23 +76,13 @@ fn check_matches_full_merge(extra: &[&str]) {
         a.extend_from_slice(&[
             "--min-upcast-levels", l, "--min-upcast-rise", r, "--min-upcast-dbar", d, "--upcast-report", &full_s,
         ]);
-        run_concat(&src, &out, &a);
+        run_markpres(&src, None, &a);
         recount(&measures, &fast, l, r, d);
         for suf in SUFFIXES {
             let (x, y) = (fs::read_to_string(with(&full, suf)).unwrap(), fs::read_to_string(with(&fast, suf)).unwrap());
-            assert_eq!(x, y, "{suf} differs at levels {l}, rise {r}, floor {d} ({extra:?})");
+            assert_eq!(x, y, "{suf} differs at levels {l}, rise {r}, floor {d}");
         }
     }
-}
-
-#[test]
-fn recount_matches_full_merge() {
-    check_matches_full_merge(&[]);
-}
-
-#[test]
-fn recount_matches_full_merge_with_missing_pressures_kept() {
-    check_matches_full_merge(&["--keep-na-pres"]);
 }
 
 #[test]
@@ -101,7 +90,7 @@ fn measures_hold_every_record_of_a_group_that_could_be_handled() {
     let (guard, src) = sources();
     let root = guard.path();
     let base = root.join("merge");
-    run_concat(&src, &root.join("out.parquet"), &["--threads", "1", "--upcast-report", base.to_str().unwrap()]);
+    run_markpres(&src, None, &["--threads", "1", "--upcast-report", base.to_str().unwrap()]);
     let rows = read_tsv(&with(&base, ".measures.tsv"));
     let h = &rows[0];
     let col = |n: &str| h.iter().position(|c| c == n).unwrap();
@@ -133,7 +122,7 @@ fn recount_rejects_measures_from_an_older_version() {
          rise_dbar\trise_share\tclass\toutcome\n",
     )
     .unwrap();
-    let args: Vec<String> = ["concat", "upcast-recount", old.to_str().unwrap(), dir.path().join("x").to_str().unwrap()]
+    let args: Vec<String> = ["upcast-recount", old.to_str().unwrap(), dir.path().join("x").to_str().unwrap()]
         .iter()
         .map(|s| s.to_string())
         .collect();

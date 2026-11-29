@@ -1,40 +1,42 @@
-//! The upcast reports end to end: `concat convert --upcast-report` on synthetic
-//! casts, then the "Full casts" section of `report summary` and the cross-product
-//! page of `report upcast`.
+//! The upcast reports end to end: markpres, concat convert and droppres on
+//! synthetic casts, then the "Drop upcasts" stage of `report summary` and the
+//! cross-product page of `report upcast`.
 
 mod upcast_fixtures;
 
 use std::fs;
 use std::path::Path;
 
-use ctddump::handle_dispatch;
 use upcast_fixtures::*;
 
-fn dispatch(args: &[&str]) {
-    let v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    handle_dispatch(&v).unwrap();
-}
-
-/// Merge the fixtures into two products (all files, and the split cast alone)
-/// and write their upcast reports, plus a two-setting sweep for the first.
+/// Run two products through markpres, concat and droppres (all files, and the
+/// split cast alone) and write their upcast reports, plus a sweep for the first.
 /// Returns the report root, and the fixtures' guard and per-file Parquet dir.
 fn report_tree(root: &Path) -> (std::path::PathBuf, tempfile::TempDir, std::path::PathBuf) {
     let (guard, src) = fixtures();
     let rep = root.join("report");
     let up = rep.join("convert/upcast");
-    let out = root.join("out.parquet");
+    let dp = rep.join("clean/droppres");
     let s = |p: &Path| p.to_str().unwrap().to_string();
-    run_concat(&src, &out, &["--threads", "1", "--upcast-report", &s(&up.join("nrt_mo_gl"))]);
-    run_concat(
+    run_pipeline(
         &src,
-        &out,
+        &root.join("nrt_mo_gl.parquet"),
+        &["--threads", "1", "--upcast-report", &s(&up.join("nrt_mo_gl"))],
+        &["--threads", "1"],
+        Some(&dp.join("nrt_mo_gl")),
+    );
+    run_pipeline(
+        &src,
+        &root.join("cora_mo.parquet"),
         &["--threads", "1", "--pattern", "GL_PR_CT_SPLT*", "--upcast-report", &s(&up.join("cora_mo"))],
+        &["--threads", "1"],
+        Some(&dp.join("cora_mo")),
     );
     for (l, r, d) in [("5", "0.5", "5"), ("3", "0.5", "5"), ("5", "0.99", "5"), ("5", "0.5", "2")] {
         let pre = up.join(format!("sweep/L{l}_R{r}_D{d}/nrt_mo_gl"));
-        run_concat(
+        run_markpres(
             &src,
-            &out,
+            None,
             &[
                 "--threads", "1", "--min-upcast-levels", l, "--min-upcast-rise", r, "--min-upcast-dbar", d,
                 "--upcast-report", &s(&pre),
@@ -66,7 +68,8 @@ fn summary_page_breaks_full_casts_down_by_case() {
         "-o", dest.to_str().unwrap(),
     ]);
     let md = fs::read_to_string(&dest).unwrap();
-    assert!(md.contains("## Full casts"), "{md}");
+    assert!(md.contains("## Drop upcasts"), "{md}");
+    assert!(md.find("## Drop upcasts").unwrap() > md.find("# Cleaning").unwrap(), "{md}");
     assert!(md.contains("**By case**"), "{md}");
     // Two split casts: 4 records, 2 dropped; kept 396 + 100, dropped 847 + 120.
     assert!(md.contains("| Split over records | 2 | 4 | 2 | 496 | 967 |"), "{md}");
@@ -80,7 +83,8 @@ fn summary_page_breaks_full_casts_down_by_case() {
     );
     assert!(md.find("| GL_PR_CT_SPLT | 5048").unwrap() < md.find("| GL_PR_CT_FULL |").unwrap(), "{md}");
     assert!(!md.contains("| GL_PR_CT_UPON |"), "{md}");
-    assert!(md.contains("upcast/nrt_mo_gl.profiles.tsv"), "{md}");
+    assert!(md.contains("clean/droppres/nrt_mo_gl.profiles.tsv"), "{md}");
+    assert!(md.contains("| Minimum rise (dbar) | 5 |"), "{md}");
 }
 
 #[test]

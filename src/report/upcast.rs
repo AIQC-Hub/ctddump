@@ -1,14 +1,18 @@
 //! `report upcast`: one page on the full down-and-up casts of every product.
 //!
-//! Reads, under `<report_dir>/convert/upcast/`:
+//! Reads, for every stem given:
 //!
-//! - `<stem>.summary.tsv` and `<stem>.profiles.tsv`, written by
-//!   `concat convert --upcast-report`, for every stem given;
-//! - `sweep/L<levels>_R<rise>_D<dbar>/<stem>.summary.tsv`, the same summaries at
-//!   other settings (written by `convert_data.sh sweep`), when present;
-//! - a list of casts to check (`check.tsv`, or `--check`), when present: columns
-//!   `filename` and `profile_no`, and optionally `stem` (limit the lookup to one
-//!   product) and `expected` (free text shown beside the result).
+//! - `<report_dir>/clean/droppres/<stem>.summary.tsv`, written by
+//!   `droppres --report`: the casts dropped from the cleaned data (inside the
+//!   region box, after QC);
+//! - under `<report_dir>/convert/upcast/`, written by `markpres --upcast-report`
+//!   over whole files: `<stem>.summary.tsv` for the settings, `<stem>.profiles.tsv`
+//!   for the casts to check, and `sweep/L<levels>_R<rise>_D<dbar>/<stem>.summary.tsv`,
+//!   the same summaries at other settings (written by `convert_data.sh sweep`),
+//!   when present;
+//! - a list of casts to check (`check.tsv` there, or `--check`), when present:
+//!   columns `filename` and `profile_no`, and optionally `stem` (limit the lookup
+//!   to one product) and `expected` (free text shown beside the result).
 //!
 //! Sections whose files are absent are left out. The page uses the same Markdown
 //! and HTML renderers as `report summary`.
@@ -34,13 +38,16 @@ pub struct Opts<'a> {
     pub output: Option<&'a Path>,
 }
 
-const DESC_PRODUCTS: &str = "Full CTD casts found by the merge (`concat convert`) before it sorts \
-    each profile by pressure, for every product. The merge keeps the downcast and drops the upcast: \
-    the levels after the deepest one for a cast in one record, the upcast records for a cast split \
-    over records of the same file, platform, time and position. Groups of upcast records only are \
-    kept and sorted, since they are the only copy. Each product's own page breaks these down further.";
+const DESC_PRODUCTS: &str = "Full CTD casts in the cleaned data of every product: found in the \
+    source order of each file before the merge sorted it by pressure (`markpres`), and dropped after \
+    the QC and region filters (`droppres`), so the counts are those of the data that is kept. The \
+    downcast is kept and the upcast dropped: the levels after the deepest one for a cast in one \
+    record, the upcast records for a cast split over records of the same file, platform, time and \
+    position. Groups of upcast records only are kept and sorted, since they are the only copy. Each \
+    product's own page breaks these down further.";
 
-const DESC_SWEEP: &str = "The same counts at the defaults and with one setting changed at a time. \
+const DESC_SWEEP: &str = "The counts over whole files, before the region and QC filters, at the \
+    defaults and with one setting changed at a time. \
     \"Levels\" is the fewest levels a pass needs (`--min-upcast-levels`), \"Rise\" the smallest share of \
     the record's pressure range it must span (`--min-upcast-rise`), and \"Floor\" the smallest rise in \
     dbar (`--min-upcast-dbar`). The pairs of a downcast and an upcast record are clear cut, so the \
@@ -48,9 +55,9 @@ const DESC_SWEEP: &str = "The same counts at the defaults and with one setting c
     between neighbouring settings. The records whose outcome changes are plotted on the Full casts: \
     records that change page.";
 
-const DESC_CHECK: &str = "Casts picked for checking by hand, with what the merge did to them at the \
-    settings of the product table. A record not in a product's upcast list was not handled: it is \
-    sorted as before.";
+const DESC_CHECK: &str = "Casts picked for checking by hand, with what `markpres` decided for them \
+    over whole files, at the settings of the product table. A record not in a product's upcast list \
+    was not handled: it is sorted as before.";
 
 /// One sweep setting: levels, rise, floor (dbar).
 pub(super) type Setting = (u64, f64, f64);
@@ -105,7 +112,7 @@ fn first(t: &Tsv, name: &str) -> String {
 pub fn run(o: Opts) -> Result<(), Box<dyn Error>> {
     let dir = upcast_dir(o.report_dir);
     let mut sections = Vec::new();
-    sections.extend(products_section(&dir, o.stems)?);
+    sections.extend(products_section(&o.report_dir.join("clean/droppres"), &dir, o.stems)?);
     sections.extend(sweep_section(&dir, o.stems)?);
     let default_check = dir.join("check.tsv");
     let check = o.check.map(Path::to_path_buf).or_else(|| default_check.exists().then_some(default_check));
@@ -131,24 +138,28 @@ pub fn run(o: Opts) -> Result<(), Box<dyn Error>> {
 const COUNT_COLS: [&str; 7] =
     ["n_one_record", "n_split_records", "n_up_only", "n_records_dropped", "n_levels_dropped", "n_platforms", "n_files"];
 
-fn products_section(dir: &Path, stems: &[(String, String)]) -> Result<Option<Section>, Box<dyn Error>> {
+/// The counts from droppres's summaries (`drop_dir`), the settings from
+/// markpres's (`mark_dir`).
+fn products_section(
+    drop_dir: &Path,
+    mark_dir: &Path,
+    stems: &[(String, String)],
+) -> Result<Option<Section>, Box<dyn Error>> {
     let mut rows = Vec::new();
     let mut files = Vec::new();
     let mut totals = [0u64; COUNT_COLS.len()];
     let mut settings = std::collections::BTreeSet::new();
     for (stem, label) in stems {
-        let path = dir.join(format!("{stem}.summary.tsv"));
+        let path = drop_dir.join(format!("{stem}.summary.tsv"));
         if !path.exists() {
             continue;
         }
         let t = Tsv::read(&path)?;
-        let mode = first(&t, "upcast");
-        settings.insert((
-            mode.clone(),
-            first(&t, "min_upcast_levels"),
-            first(&t, "min_upcast_rise"),
-            first(&t, "min_upcast_dbar"),
-        ));
+        let marked = mark_dir.join(format!("{stem}.summary.tsv"));
+        let m = if marked.exists() { Some(Tsv::read(&marked)?) } else { None };
+        let mset = |name: &str| m.as_ref().map(|m| first(m, name)).unwrap_or_default();
+        let mode = mset("upcast");
+        settings.insert((mode.clone(), mset("min_upcast_levels"), mset("min_upcast_rise"), mset("min_upcast_dbar")));
         let mut row = vec![label.clone(), if mode == "keep" { "kept".into() } else { "dropped".into() }];
         for (i, c) in COUNT_COLS.iter().enumerate() {
             let n = t.sum_u64(c);
@@ -171,7 +182,9 @@ fn products_section(dir: &Path, stems: &[(String, String)]) -> Result<Option<Sec
     }
     let setting = if settings.len() == 1 {
         let (mode, l, r, d) = settings.iter().next().unwrap();
-        if mode == "keep" {
+        if mode.is_empty() {
+            "Settings: not known (no markpres summary under convert/upcast/).".to_string()
+        } else if mode == "keep" {
             "Settings: upcasts kept (`--upcast keep`).".to_string()
         } else {
             format!(
@@ -180,7 +193,7 @@ fn products_section(dir: &Path, stems: &[(String, String)]) -> Result<Option<Sec
             )
         }
     } else {
-        "The products were merged with different settings; see each product's summary TSV.".to_string()
+        "The products were marked with different settings; see each product's markpres summary TSV.".to_string()
     };
     Ok(Some(Section {
         level: 1,

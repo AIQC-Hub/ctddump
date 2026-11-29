@@ -9,8 +9,8 @@ consuming the previous phases' output:
 | Phase | Script | What it does |
 |-------|--------|--------------|
 | 1. Download | [`download_data.sh`](https://github.com/AIQC-Hub/ctddump/blob/main/scripts/download_data.sh) | Download the source NetCDF from Copernicus Marine into `source/`. |
-| 2. Convert | [`convert_data.sh`](https://github.com/AIQC-Hub/ctddump/blob/main/scripts/convert_data.sh) | Convert + merge to Parquet, export + merge headers. |
-| 3. Clean | [`clean_data.sh`](https://github.com/AIQC-Hub/ctddump/blob/main/scripts/clean_data.sh) | Drop bad-QC profiles, drop all-NA profiles, restrict to the region. |
+| 2. Convert | [`convert_data.sh`](https://github.com/AIQC-Hub/ctddump/blob/main/scripts/convert_data.sh) | Convert to Parquet, mark the upcasts, merge, export + merge headers. |
+| 3. Clean | [`clean_data.sh`](https://github.com/AIQC-Hub/ctddump/blob/main/scripts/clean_data.sh) | Drop bad-QC profiles, restrict to the region, drop the marked upcasts, drop all-NA profiles. |
 | 4. De-duplicate | [`dedup_data.sh`](https://github.com/AIQC-Hub/ctddump/blob/main/scripts/dedup_data.sh) | Mark duplicate profiles, then remove them. |
 | 5. Compare | [`compare_data.sh`](https://github.com/AIQC-Hub/ctddump/blob/main/scripts/compare_data.sh) | Cross-compare each region's products (NRT, GL, CORA) for coverage. |
 | 6. Summarise | [`summary_data.sh`](https://github.com/AIQC-Hub/ctddump/blob/main/scripts/summary_data.sh) | Build a per-unit Markdown/HTML summary page from the reports. |
@@ -88,12 +88,12 @@ The granularity differs by script:
 - **`clean_data.sh` and `dedup_data.sh`** default to **per file**: one worker
   per merged file (a *stem* within a region), the finest granularity (8 files
   across the three regions). Each file runs its whole stage chain (e.g.
-  `dropqc → dropna → filter → report`) in order. Pass `--by-region` for one
+  `dropqc → filter → droppres → dropna`, each with its report) in order. Pass `--by-region` for one
   worker per region instead (coarser), or `--sequential` for no parallelism.
 - **`convert_data.sh`** defaults to **per unit**: one worker per
   *(region, product)*, where each region's three products are its regional NRT,
   the Global (GL), and CORA (9 units across the three regions). Each unit runs
-  its own convert → merge → header → merge-header chain in order. Pass
+  its own convert → markpres → merge → header → merge-header chain in order. Pass
   `--by-region` for one worker per region instead (its three products in order),
   or `--sequential` for no parallelism.
 - **`compare_data.sh`** defaults to **per comparison**: one worker per
@@ -211,9 +211,9 @@ leaves any earlier reports in place unchanged.
 
 ```bash
 scripts/convert_data.sh                    # process + report, all regions
-scripts/convert_data.sh process arctic     # just convert + merge the Arctic
+scripts/convert_data.sh process arctic     # just convert + mark + merge the Arctic
 scripts/convert_data.sh report             # rewrite the reports from the merged outputs
-scripts/convert_data.sh merge              # re-merge the existing per-file Parquet only
+scripts/convert_data.sh merge              # re-mark and re-merge the existing per-file Parquet only
 scripts/convert_data.sh sweep mediterranean  # optional: upcast counts at other settings
 ```
 
@@ -221,69 +221,72 @@ Reads the source NetCDF from `source/` (`-s/--src`); writes merged Parquet to
 `output/convert/`, merged headers to `output/header/`, and summaries to
 `report/convert/` (Parquet data) and `report/header/` (header YAML).
 
+Before the merge, `process` runs [`markpres`](./commands/markpres.md) on the
+per-file Parquet of each unit (`output/convert/<region>/<product>/`, kept
+after the merge). It writes:
+
+- a marked copy to `output/convert/marked/<region>/<product>/`, which is what
+  the merge reads: four extra columns mark the upcast levels of full down-and-up
+  casts and keep each level's source record and order through the merge;
+  `clean_data.sh`'s `droppres` drops the marked levels and removes the columns;
+- `report/convert/checkpres/<stem>.profiles.tsv`, `.platforms.tsv` and
+  `.summary.tsv`: the profiles whose pressure does not increase in the source
+  order, shown in the summary page's **Pressure order** section;
+- `report/convert/upcast/<stem>.profiles.tsv`, `.platforms.tsv`,
+  `.summary.tsv` and `.measures.tsv`: the full casts it marked, over whole
+  files, with the settings and the measures that `sweep` reads.
+
 The merge runs `concat convert` with its defaults, so **the merged Parquet has
 each profile's observations sorted by increasing pressure**, and observations
-without a pressure value are dropped. Full down-and-up casts keep their
-downcast and lose their upcast; the merge writes the casts it handled to
-`report/convert/upcast/<stem>.profiles.tsv`, `.platforms.tsv` and `.summary.tsv`,
-shown in the summary page's **Full casts** section. Every later phase works on
-this order.
+without a pressure value are dropped. Full casts are still whole in the merged
+Parquet: their upcast levels are sorted with the rest until `droppres` drops
+them. Every later phase works on this order.
 See [Row order and numbering](./output-schema.md#row-order-and-numbering).
 
-Because the merge hides the source order, the `report` command also runs
-[`checkpres`](./commands/checkpres.md) on the per-file Parquet each merge was
-built from (`output/convert/<region>/<product>/`, kept after the merge) and
-writes `report/convert/checkpres/<stem>.profiles.tsv`, `.platforms.tsv` and
-`.summary.tsv`: the profiles whose pressure does not increase in the source
-order. The summary page shows them in its **Pressure order** section.
-
-`merge` merges the per-file Parquet that `process` already wrote again, with
-the upcast reports, without converting the NetCDF or the headers. Use it after
-updating ctddump, for example to write measures that `sweep` can read.
+`merge` marks and merges the per-file Parquet that `process` already wrote
+again, without converting the NetCDF or the headers. Use it after updating
+ctddump.
 
 `sweep` is optional and is not part of `all`. It is only needed to choose the
-upcast thresholds; the normal merge does not need it.
+upcast thresholds; the normal run does not need it.
 
-`sweep` decides the merge's upcasts again to confirm its thresholds: at the
-defaults, and with one setting changed at a time to each value of
-`--sweep-levels` (default `"3 5 10"`), `--sweep-rises` (default `"0.3 0.5 0.8"`)
-and `--sweep-dbars` (default `"2 5 10"`). Each setting writes the upcast
-reports to `report/convert/upcast/sweep/L<levels>_R<rise>_D<dbar>/<stem>.*.tsv`.
-It reads the measures the merge of `process` wrote
-(`report/convert/upcast/<stem>.measures.tsv`) with
-[`concat upcast-recount`](./commands/concat.md#concat-upcast-recount), so it takes
-seconds and leaves the merged output untouched. Those measures must come from
-ctddump 0.38 or later; with older ones, run `merge` first.
-
-`--full-sweep` merges the per-file Parquet again for each setting instead,
-discarding each merged Parquet. It writes the same reports, and is only worth
-running to check the recount.
-
-> **Warning: `--full-sweep` takes hours, and can take days.** Each setting is a
-> full merge of the product's per-file Parquet, and the default values make 7
-> settings per product, so it takes about seven times as long as the merge in
-> `process`. On the large products (Mediterranean GL and CORA) that can mean
-> days. Run it on one region at a time if you can, and on a machine where it can
-> run unattended (pass `-y` to skip the prompt). The script prints the number of
-> merges before it asks to start.
+`sweep` decides the upcasts again to confirm the thresholds: at the defaults,
+and with one setting changed at a time to each value of `--sweep-levels`
+(default `"3 5 10"`), `--sweep-rises` (default `"0.3 0.5 0.8"`) and
+`--sweep-dbars` (default `"2 5 10"`). Each setting writes the upcast reports to
+`report/convert/upcast/sweep/L<levels>_R<rise>_D<dbar>/<stem>.*.tsv`. It reads
+the measures `markpres` wrote (`report/convert/upcast/<stem>.measures.tsv`) with
+[`upcast-recount`](./commands/markpres.md#upcast-recount), so it takes seconds
+and leaves the data untouched. The counts are over whole files, before the
+region and QC filters.
 
 ## `clean_data.sh`
 
-Cleans the merged Parquet from phase 1. Commands: `dropqc`, `dropna`, `filter`,
-`report`, `all` *(default)*. The stages chain
-`output/convert → clean/dropqc → clean/dropna → clean/filter`, with a summary of
-each stage in `report/clean/{dropqc,dropna,filter}/`. The `filter` step applies
-each region's bounding box(es).
+Cleans the merged Parquet from phase 1. Commands: `dropqc`, `filter`,
+`droppres`, `dropna`, `report`, `all` *(default)*. The stages chain
+`output/convert → clean/dropqc → clean/filter → clean/droppres → clean/dropna`,
+with a summary of each stage in `report/clean/<stage>/`. The `filter` step
+applies each region's bounding box(es). The `droppres` step drops the upcast
+levels that `markpres` marked and writes the casts it dropped to
+`report/clean/droppres/<stem>.profiles.tsv`, `.platforms.tsv` and
+`.summary.tsv`: the counts inside the region box, after QC, shown in the summary
+page's **Drop upcasts** stage.
+
+`dropqc`, `filter` and `dropna` each drop whole profiles, so their order among
+themselves does not change the result. `droppres` runs after `dropqc` and
+`filter`, so its counts are those of the data that is kept, and before
+`dropna`, which must judge a profile without its upcast (a profile whose only
+salinity values are in its upcast has none once the upcast is dropped).
 
 ```bash
-scripts/clean_data.sh                       # dropqc → dropna → filter → report, all regions
+scripts/clean_data.sh                       # dropqc → filter → droppres → dropna, all regions
 scripts/clean_data.sh -y all baltic         # skip the prompt, Baltic only
 ```
 
 ## `dedup_data.sh`
 
 Removes duplicate profiles from the cleaned data. Commands: `markdup`, `report`,
-`dedup`, `all` *(default)*. It reads `output/clean/filter`, writes marked data to
+`dedup`, `all` *(default)*. It reads `output/clean/dropna`, writes marked data to
 `output/dedup/markdup/` (plus a duplicates TSV) and de-duplicated data to
 `output/dedup/dedup/`, with summaries under `report/dedup/{markdup,dedup}/`.
 
@@ -340,8 +343,8 @@ section is simply omitted.
 
 After the per-stem pages it writes one cross-product page, `summary/upcast.md`
 ([`report upcast`](./commands/report.md#report-upcast)), on the full casts of
-every selected product that has upcast reports: the counts by product, the
-`convert_data.sh sweep` results when present, and the casts listed in
+every selected product that has upcast reports: the counts by product in the
+cleaned data (from `droppres`), the `convert_data.sh sweep` results when present, and the casts listed in
 `report/convert/upcast/check.tsv` when that file exists. When the sweep exists it
 also writes `summary/upcast-plots.md`
 ([`report upcast-plots`](./commands/report.md#report-upcast-plots)): the records

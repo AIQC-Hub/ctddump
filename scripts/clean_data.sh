@@ -1,17 +1,25 @@
 #!/usr/bin/env bash
 #
-# clean_data.sh — clean the merged Parquet outputs of convert_data.sh with
+# clean_data.sh: clean the merged Parquet outputs of convert_data.sh with
 # ctddump, for the Arctic, Baltic, and Mediterranean seas. Four steps run in
 # order, each reading the previous step's output:
 #
-#   dropqc   Drop profiles flagged bad in time_qc / position_qc.
-#   dropna   Drop profiles that are all-NA in temp, psal, or pres.
-#   filter   Keep profiles inside the region's bounding box(es).
-#   report   Summarise each stage's Parquet output as TSV.
+#   dropqc    Drop profiles flagged bad in time_qc / position_qc.
+#   filter    Keep profiles inside the region's bounding box(es).
+#   droppres  Drop the upcast levels of full casts (marked by convert_data.sh's
+#             markpres), and count them.
+#   dropna    Drop profiles that are all-NA in temp, psal, or pres.
+#   report    Summarise each stage's Parquet output as TSV.
+#
+# dropqc, filter and dropna drop whole profiles, so their order among
+# themselves does not change the result. droppres runs after dropqc and filter,
+# so its counts are those of the data that is kept, and before dropna, which
+# must judge a profile without its upcast.
 #
 # The stages chain through sub-directories of $OUT/clean:
-#   $OUT/convert -> clean/dropqc -> clean/dropna -> clean/filter
-# and a summary of each stage lands in $REPORT/clean/{dropqc,dropna,filter}/
+#   $OUT/convert -> clean/dropqc -> clean/filter -> clean/droppres -> clean/dropna
+# and a summary of each stage lands in $REPORT/clean/<stage>/, with the casts
+# droppres counted in $REPORT/clean/droppres/<stem>.{summary,profiles,platforms}.tsv
 # (convert_data.sh writes to $REPORT/convert/ and $REPORT/header/).
 #
 # Usage:
@@ -19,10 +27,11 @@
 #
 # Commands:
 #   dropqc      Drop bad-QC profiles.
-#   dropna      Drop all-NA profiles.
 #   filter      Keep profiles inside the region bounding box(es).
+#   droppres    Drop the marked upcast levels.
+#   dropna      Drop all-NA profiles.
 #   report      Summarise the cleaned Parquet outputs as TSV.
-#   all         dropqc, dropna, filter, then report.  (default)
+#   all         dropqc, filter, droppres, dropna, each with its report.  (default)
 #   help        Show this help.
 #
 # Regions:  arctic  baltic  mediterranean   (default: all three; "all" also works)
@@ -130,12 +139,14 @@ fi
 # Stage directories (each step reads the previous one).
 SRC_DIR="$OUT/convert"          # convert_data.sh merged Parquet (input)
 QC_DIR="$OUT/clean/dropqc"
-NA_DIR="$OUT/clean/dropna"
-CLEAN_DIR="$OUT/clean/filter"   # final cleaned data
+FILTER_DIR="$OUT/clean/filter"
+UP_DIR="$OUT/clean/droppres"
+NA_DIR="$OUT/clean/dropna"      # final cleaned data
 # Each stage's report mirrors its data dir under $REPORT/clean/.
 REPORT_QC_DIR="$REPORT/clean/dropqc"
-REPORT_NA_DIR="$REPORT/clean/dropna"
 REPORT_FILTER_DIR="$REPORT/clean/filter"
+REPORT_UP_DIR="$REPORT/clean/droppres"
+REPORT_NA_DIR="$REPORT/clean/dropna"
 
 REGIONS=(arctic baltic mediterranean)
 
@@ -273,16 +284,23 @@ do_dropqc() {  # <region> <stem>
   measure "dropqc $2" ctddump dropqc "$SRC_DIR/$2.parquet" "$QC_DIR/$2.parquet"
 }
 
-do_dropna() {  # <region> <stem>
-  [[ -f "$QC_DIR/$2.parquet" ]] || { log "skip dropna $2 (missing input)"; return 0; }
-  mkdir -p "$NA_DIR"; log "dropna $2"
-  measure "dropna $2" ctddump dropna "$QC_DIR/$2.parquet" "$NA_DIR/$2.parquet"
+do_filter() {  # <region> <stem>
+  [[ -f "$QC_DIR/$2.parquet" ]] || { log "skip filter $2 (missing input)"; return 0; }
+  mkdir -p "$FILTER_DIR"; log "filter $2"
+  "filter_box_$1" "$QC_DIR/$2.parquet" "$FILTER_DIR/$2.parquet" "$2"
 }
 
-do_filter() {  # <region> <stem>
-  [[ -f "$NA_DIR/$2.parquet" ]] || { log "skip filter $2 (missing input)"; return 0; }
-  mkdir -p "$CLEAN_DIR"; log "filter $2"
-  "filter_box_$1" "$NA_DIR/$2.parquet" "$CLEAN_DIR/$2.parquet" "$2"
+do_droppres() {  # <region> <stem> -- also writes the casts it dropped
+  [[ -f "$FILTER_DIR/$2.parquet" ]] || { log "skip droppres $2 (missing input)"; return 0; }
+  mkdir -p "$UP_DIR" "$REPORT_UP_DIR"; log "droppres $2 (casts: $REPORT_UP_DIR/$2.*.tsv)"
+  measure "droppres $2" ctddump droppres --report "$REPORT_UP_DIR/$2" \
+    "$FILTER_DIR/$2.parquet" "$UP_DIR/$2.parquet"
+}
+
+do_dropna() {  # <region> <stem>
+  [[ -f "$UP_DIR/$2.parquet" ]] || { log "skip dropna $2 (missing input)"; return 0; }
+  mkdir -p "$NA_DIR"; log "dropna $2"
+  measure "dropna $2" ctddump dropna "$UP_DIR/$2.parquet" "$NA_DIR/$2.parquet"
 }
 
 do_report_dropqc() {  # <region> <stem>
@@ -291,38 +309,47 @@ do_report_dropqc() {  # <region> <stem>
   measure "report dropqc $2" ctddump report parquet --level platform "$QC_DIR/$2.parquet" "$REPORT_QC_DIR/$2.parquet.tsv"
 }
 
+do_report_filter() {  # <region> <stem>
+  [[ -f "$FILTER_DIR/$2.parquet" ]] || { log "skip report (filter) $2 (missing input)"; return 0; }
+  mkdir -p "$REPORT_FILTER_DIR"; log "report (filter) $2"
+  measure "report filter $2" ctddump report parquet --level platform "$FILTER_DIR/$2.parquet" "$REPORT_FILTER_DIR/$2.parquet.tsv"
+}
+
+do_report_droppres() {  # <region> <stem>
+  [[ -f "$UP_DIR/$2.parquet" ]] || { log "skip report (droppres) $2 (missing input)"; return 0; }
+  mkdir -p "$REPORT_UP_DIR"; log "report (droppres) $2"
+  measure "report droppres $2" ctddump report parquet --level platform "$UP_DIR/$2.parquet" "$REPORT_UP_DIR/$2.parquet.tsv"
+}
+
 do_report_dropna() {  # <region> <stem>
   [[ -f "$NA_DIR/$2.parquet" ]] || { log "skip report (dropna) $2 (missing input)"; return 0; }
   mkdir -p "$REPORT_NA_DIR"; log "report (dropna) $2"
   measure "report dropna $2" ctddump report parquet --level platform "$NA_DIR/$2.parquet" "$REPORT_NA_DIR/$2.parquet.tsv"
 }
 
-do_report_filter() {  # <region> <stem>
-  [[ -f "$CLEAN_DIR/$2.parquet" ]] || { log "skip report (filter) $2 (missing input)"; return 0; }
-  mkdir -p "$REPORT_FILTER_DIR"; log "report (filter) $2"
-  measure "report filter $2" ctddump report parquet --level platform "$CLEAN_DIR/$2.parquet" "$REPORT_FILTER_DIR/$2.parquet.tsv"
-}
-
 # The standalone `report` command summarises whichever stages exist.
 do_report() {  # <region> <stem>
-  [[ -d "$QC_DIR" ]]    && do_report_dropqc "$1" "$2"
-  [[ -d "$NA_DIR" ]]    && do_report_dropna "$1" "$2"
-  [[ -d "$CLEAN_DIR" ]] && do_report_filter "$1" "$2"
+  [[ -d "$QC_DIR" ]]     && do_report_dropqc "$1" "$2"
+  [[ -d "$FILTER_DIR" ]] && do_report_filter "$1" "$2"
+  [[ -d "$UP_DIR" ]]     && do_report_droppres "$1" "$2"
+  [[ -d "$NA_DIR" ]]     && do_report_dropna "$1" "$2"
 }
 
-# Run <cmd> for one file. For `all` the steps chain dropqc -> dropna -> filter on
-# that file (each stage reads the previous stage's output), reporting each stage
-# as it completes.
+# Run <cmd> for one file. For `all` the steps chain dropqc -> filter -> droppres
+# -> dropna on that file (each stage reads the previous stage's output),
+# reporting each stage as it completes.
 run_file() {  # <cmd> <region> <stem>
   local cmd="$1" r="$2" s="$3"
   case "$cmd" in
-    dropqc) do_dropqc "$r" "$s" ;;
-    dropna) do_dropna "$r" "$s" ;;
-    filter) do_filter "$r" "$s" ;;
-    report) do_report "$r" "$s" ;;
-    all)    do_dropqc "$r" "$s"; do_report_dropqc "$r" "$s"
-            do_dropna "$r" "$s"; do_report_dropna "$r" "$s"
-            do_filter "$r" "$s"; do_report_filter "$r" "$s" ;;
+    dropqc)   do_dropqc "$r" "$s" ;;
+    filter)   do_filter "$r" "$s" ;;
+    droppres) do_droppres "$r" "$s" ;;
+    dropna)   do_dropna "$r" "$s" ;;
+    report)   do_report "$r" "$s" ;;
+    all)      do_dropqc "$r" "$s";   do_report_dropqc "$r" "$s"
+              do_filter "$r" "$s";   do_report_filter "$r" "$s"
+              do_droppres "$r" "$s"; do_report_droppres "$r" "$s"
+              do_dropna "$r" "$s";   do_report_dropna "$r" "$s" ;;
   esac
 }
 
@@ -397,7 +424,7 @@ main() {
 
   case "$cmd" in
     -h|--help|help) usage; return 0 ;;
-    dropqc|dropna|filter|report|all) ;;
+    dropqc|filter|droppres|dropna|report|all) ;;
     *) echo "Unknown command: $cmd" >&2; usage; return 1 ;;
   esac
 

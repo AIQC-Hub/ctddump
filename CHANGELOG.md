@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+- Full down-and-up CTD casts keep their downcast. `concat convert` sorts each profile by pressure, which interleaved the two passes of a cast (every pressure held one value from the way down and one from the way up), so tests that compare neighbouring levels compared the two passes. The casts can only be told from the stored order, so they are now marked before the merge and dropped during cleaning:
+  - `markpres` command (replaces `checkpres`): reads the per-file Parquet in stored order. `--order-report PREFIX` writes the pressure-order report `checkpres` wrote. With `<dest>`, it writes a copy of each file with four columns: `src_profile_no` and `src_observation_no` (the source record and level order, which survive the merge's renumbering), `upcast_outcome` (`trimmed`, `dropped`, `kept_down`, `kept_up_only` or `sorted`) and `is_upcast`. A full cast in one record has the levels after its deepest marked; a cast split over records of the same file, platform, time and position has its upcast records marked whole; groups of upcast records only are kept. A pass needs at least `--min-upcast-levels` levels (default 5) and a rise (or descent) of at least `--min-upcast-rise` of the record's pressure range (default 0.5) and `--min-upcast-dbar` dbar (default 5); `--upcast keep` marks nothing. `--upcast-report PREFIX` writes the casts found and the measures of every record looked at, over whole files
+  - `droppres` command: drops the marked levels from a merged file, renumbers `observation_no` in the profiles that lost rows, and removes the four columns. `--report PREFIX` counts the casts in the rows it sees. It runs after `dropqc` and `filter`, so the counts are those of the data that is kept (inside the region box, after QC), and before `dropna`, which must judge a profile without its upcast
+  - `upcast-recount` command: decides the casts again at other settings from `markpres`'s measures TSV in seconds, with reports identical, byte for byte, to `markpres` at those settings
+  - `convert_data.sh` runs `markpres` before each merge (marked copies in `output/convert/marked/`, reports in `report/convert/checkpres/` and `report/convert/upcast/`) and merges the marked copies; `merge` re-marks and re-merges the existing per-file Parquet; the optional `sweep` recounts at the defaults and with one setting changed at a time
+  - `report summary` pages gain a **Drop upcasts** cleaning stage (counts, settings, casts by case, the largest casts, platforms); `report upcast` writes one page across products (counts in the cleaned data, the settings sweep, casts to check from `check.tsv`), and `report upcast-plots` plots the records whose outcome changes with the setting. `summary_data.sh` writes both pages and `summary_site.sh` links them
+- The confirmed settings (5 levels, 0.5 of the range, 5 dbar) sit in the gaps of the measured distributions: almost every record rises either under 0.1 or over 0.9 of its range, and a rise under 5 dbar is rare, so values from 0.3 to 0.8 and the floor give the same casts
+
+### Changed
+- `clean_data.sh` runs `dropqc`, `filter`, `droppres`, `dropna` (was `dropqc`, `dropna`, `filter`). `dropqc`, `filter` and `dropna` drop whole profiles, so their order among themselves does not change the result. The final cleaned data is in `output/clean/dropna/`, which `dedup_data.sh` reads
+- `concat convert` merges marked and unmarked files alike; on unmarked files its output is that of 0.37.2
+
+### Removed
+- `checkpres`: use `markpres --order-report PREFIX <src>` for the same report
+
 ## [0.37.2] - 2026-11-09
 
 ### Added
