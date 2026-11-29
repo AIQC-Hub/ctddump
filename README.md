@@ -146,18 +146,27 @@ ctddump header cora    input.nc output.yaml
 ctddump header generic input.nc output.yaml   # any NetCDF, all global attributes
 ```
 
-### `checkpres`: find profiles whose pressure does not increase
+### `markpres`: check the pressure order and mark the upcasts of full casts
 
 ```
-ctddump checkpres [OPTIONS] <src> <out_prefix>
+ctddump markpres [OPTIONS] <src> [dest]
 ```
 
-Checks each profile of the per-file Parquet written by `batch convert`, in source order, before `concat convert` sorts it by pressure. A profile is reported when its pressure steps down between two observations (missing pressures are skipped, a repeated pressure is fine), as `reversed` (stored bottom-up) or `non_monotonic` (both up and down). `<src>` is a directory (with `--pattern`, as for `concat convert`) or one file. It writes `<out_prefix>.profiles.tsv` (each reported profile with its file, platform, time, position and the size of the drops), `.platforms.tsv` (per platform) and `.summary.tsv` (totals). `--min-drop DBAR` ignores small drops, `--pres-qc 1,2` uses only pressures with those flags, and `--threads N` caps the files checked in parallel.
+Reads the per-file Parquet written by `batch convert`, in source order, before `concat convert` sorts it by pressure. With `--order-report PREFIX`, it reports each profile whose pressure steps down between two observations (missing pressures are skipped, a repeated pressure is fine), as `reversed` (stored bottom-up) or `non_monotonic` (both up and down), in `<PREFIX>.profiles.tsv`, `.platforms.tsv` and `.summary.tsv`; `--min-drop DBAR` ignores small drops and `--pres-qc 1,2` uses only pressures with those flags. With `<dest>`, it writes a copy of each file with four columns that mark the upcasts of full down-and-up casts (a cast in one record, or split into a downcast and an upcast record) for `droppres`, and keep each level's source record and order through the merge. `--min-upcast-levels`, `--min-upcast-rise` and `--min-upcast-dbar` (defaults 5, 0.5, 5) set what counts as a pass, and `--upcast-report PREFIX` writes the casts found and the measures of every record looked at; `ctddump upcast-recount` recounts those measures at other settings in seconds. `<src>` is a directory (with `--pattern`, as for `concat convert`) or one file; `--threads N` caps the files processed in parallel.
 
 ```bash
-ctddump checkpres /data/parquet reports/arctic
-ctddump checkpres --min-drop 0.1 --pres-qc 1,2 /data/parquet reports/arctic
+ctddump markpres --order-report reports/arctic /data/parquet
+ctddump markpres --order-report report/convert/checkpres/nrt_mo_gl \
+  --upcast-report report/convert/upcast/nrt_mo_gl /data/parquet /data/marked
 ```
+
+### `droppres`: drop the marked upcasts
+
+```
+ctddump droppres [--report PREFIX] <src> <dest>
+```
+
+Drops the rows `markpres` marked from a merged file, renumbers `observation_no` in the profiles that lost rows, and removes the mark columns. Run it after `dropqc` and `filter` (so its `--report` counts the casts in the data that is kept) and before `dropna` and `markdup`.
 
 ### `concat`: merge files from a directory tree into a single file
 

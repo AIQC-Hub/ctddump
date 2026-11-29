@@ -106,11 +106,8 @@ fn build_range_df(
     }
 
     let Some(frame) = acc else { return Ok(None) };
-    let mut lf = frame.lazy();
-    if config.drop_na_pres {
-        lf = filter_valid_pres(lf);
-    }
-    let df = renumber(lf, config.sort_by_pres).collect()?;
+    let frame = if config.drop_na_pres { filter_valid_pres(frame.lazy()) } else { frame.lazy() };
+    let df = renumber(frame, config.sort_by_pres).collect()?;
     if df.height() == 0 {
         return Ok(None);
     }
@@ -126,7 +123,8 @@ fn build_and_write_range(
     config: &ConcatConfig,
     temp_path: &Path,
 ) -> Result<(), String> {
-    match build_range_df(spans, lo, hi, config).map_err(|e| e.to_string())? {
+    let df = build_range_df(spans, lo, hi, config).map_err(|e| e.to_string())?;
+    match df {
         None => Ok(()),
         Some(mut df) => {
             let f = std::fs::File::create(temp_path)
@@ -417,25 +415,24 @@ pub fn run_concat_parquet(
         let temp_paths: Vec<PathBuf> =
             (0..ranges.len()).map(|i| temp_path_for(output_file, i)).collect();
 
-        let work = || -> Vec<String> {
+        let work = || -> Vec<Result<(), String>> {
             ranges
                 .par_iter()
                 .zip(temp_paths.par_iter())
-                .filter_map(|((lo, hi), tmp)| {
-                    build_and_write_range(&index.spans, lo, hi, config, tmp).err()
-                })
+                .map(|((lo, hi), tmp)| build_and_write_range(&index.spans, lo, hi, config, tmp))
                 .collect()
         };
 
         // rayon's default 2 MiB worker stack overflows inside Polars' parquet
         // writer on large ranges; match the 16 MiB stack used by batch mode.
         const WORKER_STACK_SIZE: usize = 16 * 1024 * 1024;
-        let errors = rayon::ThreadPoolBuilder::new()
+        let results = rayon::ThreadPoolBuilder::new()
             .stack_size(WORKER_STACK_SIZE)
             .num_threads(n_threads)
             .build()
             .map_err(|e| format!("Failed to build thread pool: {}", e))?
             .install(work);
+        let errors: Vec<String> = results.into_iter().filter_map(Result::err).collect();
 
         if !errors.is_empty() {
             for tmp in &temp_paths {

@@ -1,23 +1,30 @@
-//! Find profiles whose pressure does not increase in observation order.
+//! `markpres`: check the pressure order of the per-file Parquet, and mark the
+//! upcasts of full down-and-up casts for `droppres`.
 //!
 //! Meant for the per-file Parquet written by `convert` / `batch convert`, before
 //! `concat convert` sorts every profile by pressure: there, rows are still in the
-//! source file's order, so a decreasing step is the source's own. A profile is
-//! one `(filename, platform_code, profile_no)`, which is exact before the merge
-//! and keeps profiles from different files apart after it.
+//! source file's order, so a decreasing step is the source's own, and a cast can
+//! be told from its stored order. Two things are done per file:
 //!
-//! Within a profile, each observation with a pressure is compared with the
-//! previous one that had a pressure (missing pressures are skipped). A step down
-//! by more than `min_drop` is a violation; a repeated pressure is not. A
-//! violating profile is `reversed` when no step goes up (stored bottom-up) and
-//! `non_monotonic` otherwise. A profile with no usable pressure is not checked
-//! and is counted apart (`n_no_pres`), so the counts match what `concat` keeps.
+//! - **The order report** (`--order-report`). A profile is one `(filename,
+//!   platform_code, profile_no)`. Within a profile, each observation with a
+//!   pressure is compared with the previous one that had a pressure (missing
+//!   pressures are skipped). A step down by more than `min_drop` is a violation;
+//!   a repeated pressure is not. A violating profile is `reversed` when no step
+//!   goes up (stored bottom-up) and `non_monotonic` otherwise. A profile with no
+//!   usable pressure is not checked and is counted apart (`n_no_pres`), so the
+//!   counts match what `concat` keeps.
+//! - **The marks** (see [`crate::upcast`]). Each file is copied to `<dest>` with
+//!   four extra columns ([`upcast::MARK_COLUMNS`]): the record's source
+//!   `profile_no` and each level's source `observation_no` (which survive the
+//!   merge's renumbering), the record's outcome, and `is_upcast` for the levels to
+//!   drop. `--upcast-report` writes the casts found and the measures of every
+//!   record looked at, over whole files.
 //!
-//! Files are read one at a time in fixed row windows and processed in parallel
-//! on plain worker threads (see [`check_files_parallel`] for why not rayon);
-//! only per-profile records are kept, so memory follows the profile count of one
-//! file plus the violating profiles. Three TSVs are written: the violating
-//! profiles, the platforms that have any, and one row of totals.
+//! Files are processed in parallel on plain worker threads (see
+//! [`process_files_parallel`] for why not rayon). The order check reads each file
+//! in fixed row windows; the marking reads the few columns it needs whole, then
+//! copies the file in row windows.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
@@ -31,6 +38,7 @@ use polars::prelude::*;
 
 use crate::concat::collect_parquet_files;
 use crate::convert::common;
+use crate::upcast::{self, Found, Outcome, UpcastConfig};
 
 /// Options for [`run`].
 #[derive(Debug, Clone)]
@@ -44,11 +52,27 @@ pub struct Opts {
     pub pres_qc: Vec<String>,
     /// Worker threads (files in parallel); `None` uses all cores.
     pub threads: Option<usize>,
+    /// How full casts are found and marked.
+    pub upcast: UpcastConfig,
+    /// Write the order report to `<prefix>.profiles.tsv`, `.platforms.tsv` and
+    /// `.summary.tsv`.
+    pub order_report: Option<PathBuf>,
+    /// Write the upcast reports to `<prefix>.summary.tsv`, `.profiles.tsv`,
+    /// `.platforms.tsv` and `.measures.tsv`.
+    pub upcast_report: Option<PathBuf>,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { pattern: "*.parquet".to_string(), min_drop: 0.0, pres_qc: Vec::new(), threads: None }
+        Opts {
+            pattern: "*.parquet".to_string(),
+            min_drop: 0.0,
+            pres_qc: Vec::new(),
+            threads: None,
+            upcast: UpcastConfig::default(),
+            order_report: None,
+            upcast_report: None,
+        }
     }
 }
 
@@ -170,6 +194,8 @@ struct FileResult {
     n_no_pres: u64,
     bad: Vec<BadProfile>,
     platforms: HashMap<String, PlatAgg>,
+    /// The casts and measures found by the marking.
+    found: Found,
 }
 
 /// Totals for the whole source (the summary TSV row).
@@ -198,20 +224,40 @@ impl Totals {
     }
 }
 
-/// Check every Parquet file under `src` (or `src` itself when it is a file) and
-/// write `<out_prefix>.profiles.tsv`, `.platforms.tsv` and `.summary.tsv`.
-/// Returns `None`, writing nothing, when no file matches.
-pub fn run(src: &Path, out_prefix: &Path, opts: &Opts) -> Result<Option<Totals>, Box<dyn Error>> {
+/// Check and mark every Parquet file under `src` (or `src` itself when it is a
+/// file). Writes the marked copies under `dest` (at the same relative paths, or
+/// to `dest` itself for a single file) when it is given, and the reports that
+/// `opts` asks for. Returns `None`, writing nothing, when no file matches.
+pub fn run(src: &Path, dest: Option<&Path>, opts: &Opts) -> Result<Option<Totals>, Box<dyn Error>> {
     if opts.min_drop.is_nan() || opts.min_drop < 0.0 {
         return Err(format!("--min-drop must be zero or positive, got {}", opts.min_drop).into());
     }
+    if dest.is_none() && opts.order_report.is_none() && opts.upcast_report.is_none() {
+        return Err("Nothing to write: give <dest>, --order-report or --upcast-report".into());
+    }
+    let single = src.is_file();
+    if let Some(d) = dest {
+        if d == src || (!single && d.starts_with(src)) {
+            return Err(format!(
+                "The marked copy ({}) must not be inside the source ({}): a later run would read it again",
+                d.display(),
+                src.display()
+            )
+            .into());
+        }
+    }
     // An absent directory matches nothing, as in `concat`: a no-op, not an error.
-    let files: Vec<PathBuf> =
-        if src.is_file() { vec![src.to_path_buf()] } else { collect_parquet_files(src, &opts.pattern)? };
+    let files: Vec<PathBuf> = if single { vec![src.to_path_buf()] } else { collect_parquet_files(src, &opts.pattern)? };
     if files.is_empty() {
         eprintln!("No files matching '{}' under {}; nothing to do.", opts.pattern, src.display());
         return Ok(None);
     }
+    let dests: Vec<Option<PathBuf>> = files
+        .iter()
+        .map(|f| {
+            dest.map(|d| if single { d.to_path_buf() } else { d.join(f.strip_prefix(src).unwrap_or(f)) })
+        })
+        .collect();
 
     let n_workers = opts
         .threads
@@ -225,13 +271,14 @@ pub fn run(src: &Path, out_prefix: &Path, opts: &Opts) -> Result<Option<Totals>,
     if std::env::var_os("POLARS_MAX_THREADS").is_none() {
         std::env::set_var("POLARS_MAX_THREADS", n_workers.to_string());
     }
-    let results = check_files_parallel(&files, n_workers, opts)?;
+    let results = process_files_parallel(&files, &dests, n_workers, opts)?;
 
     let mut errors = Vec::new();
     let mut totals = Totals { n_files: files.len() as u64, ..Totals::default() };
     let mut bad: Vec<BadProfile> = Vec::new();
     let mut platforms: BTreeMap<String, PlatAgg> = BTreeMap::new();
     let mut bad_files: HashSet<String> = HashSet::new();
+    let mut found = Found::default();
     for r in results {
         match r {
             Err(e) => errors.push(e),
@@ -245,11 +292,12 @@ pub fn run(src: &Path, out_prefix: &Path, opts: &Opts) -> Result<Option<Totals>,
                     bad_files.extend(fr.bad.iter().map(|b| b.filename.clone()));
                 }
                 bad.extend(fr.bad);
+                found.extend(fr.found);
             }
         }
     }
     if !errors.is_empty() {
-        return Err(format!("Pressure check errors:\n{}", errors.join("\n")).into());
+        return Err(format!("markpres errors:\n{}", errors.join("\n")).into());
     }
 
     totals.n_platforms = platforms.len() as u64;
@@ -263,13 +311,15 @@ pub fn run(src: &Path, out_prefix: &Path, opts: &Opts) -> Result<Option<Totals>,
         (&a.platform_code, a.ts_ms, &a.filename, a.profile_no).cmp(&(&b.platform_code, b.ts_ms, &b.filename, b.profile_no))
     });
 
-    if let Some(dir) = out_prefix.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("Cannot create output directory {}: {}", dir.display(), e))?;
+    if let Some(prefix) = &opts.order_report {
+        if let Some(dir) = prefix.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("Cannot create output directory {}: {}", dir.display(), e))?;
+        }
+        write_profiles(&with_suffix(prefix, ".profiles.tsv"), &bad)?;
+        write_platforms(&with_suffix(prefix, ".platforms.tsv"), &platforms)?;
+        write_summary(&with_suffix(prefix, ".summary.tsv"), &totals)?;
     }
-    write_profiles(&with_suffix(out_prefix, ".profiles.tsv"), &bad)?;
-    write_platforms(&with_suffix(out_prefix, ".platforms.tsv"), &platforms)?;
-    write_summary(&with_suffix(out_prefix, ".summary.tsv"), &totals)?;
 
     eprintln!(
         "{} of {} profiles ({:.2}%) have decreasing pressure: {} reversed, {} non-monotonic; {} without pressure not checked",
@@ -280,10 +330,17 @@ pub fn run(src: &Path, out_prefix: &Path, opts: &Opts) -> Result<Option<Totals>,
         totals.n_non_monotonic,
         totals.n_no_pres
     );
+    if opts.upcast.mode == upcast::UpcastMode::Drop {
+        let levels: u64 = found.casts.iter().map(|c| c.n_dropped).sum();
+        eprintln!("Upcasts: {} cast(s) marked, {} level(s) to drop.", found.casts.len(), levels);
+    }
+    if let Some(prefix) = &opts.upcast_report {
+        upcast::write_reports(prefix, Some(&opts.upcast), &mut found, true)?;
+    }
     Ok(Some(totals))
 }
 
-/// Check `files` on plain worker threads that take the next file from a shared
+/// Process `files` on plain worker threads that take the next file from a shared
 /// counter, and return the results in file order.
 ///
 /// Not a rayon pool on purpose: a rayon worker that waits inside Polars steals
@@ -291,8 +348,9 @@ pub fn run(src: &Path, out_prefix: &Path, opts: &Opts) -> Result<Option<Totals>,
 /// own stack. With thousands of small files (a CORA directory) the nesting grows
 /// until even a 16 MiB stack overflows. Plain threads never steal, so each check
 /// runs on a fresh stack.
-fn check_files_parallel(
+fn process_files_parallel(
     files: &[PathBuf],
+    dests: &[Option<PathBuf>],
     n_workers: usize,
     opts: &Opts,
 ) -> Result<Vec<Result<FileResult, String>>, Box<dyn Error>> {
@@ -303,7 +361,8 @@ fn check_files_parallel(
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
             let Some(f) = files.get(i) else { break };
-            done.push((i, check_file(f, opts).map_err(|e| format!("{}: {}", f.display(), e))));
+            let r = process_file(f, dests[i].as_deref(), opts);
+            done.push((i, r.map_err(|e| format!("{}: {}", f.display(), e))));
         }
         done
     };
@@ -319,14 +378,14 @@ fn check_files_parallel(
             handles.push(h);
         }
         for h in handles {
-            let done = h.join().map_err(|_| "A worker thread panicked while checking files".to_string())?;
+            let done = h.join().map_err(|_| "A worker thread panicked while processing files".to_string())?;
             for (i, r) in done {
                 results[i] = Some(r);
             }
         }
         Ok(())
     })?;
-    Ok(results.into_iter().map(|r| r.unwrap_or_else(|| Err("file was not checked".to_string()))).collect())
+    Ok(results.into_iter().map(|r| r.unwrap_or_else(|| Err("file was not processed".to_string()))).collect())
 }
 
 /// `<prefix><suffix>`, keeping any dots already in the prefix.
@@ -497,7 +556,119 @@ fn check_file(path: &Path, opts: &Opts) -> Result<FileResult, Box<dyn Error>> {
     for agg in platforms.values_mut() {
         agg.n_files = 1;
     }
-    Ok(FileResult { n_profiles: profs.len() as u64 - n_no_pres, n_no_pres, bad, platforms })
+    Ok(FileResult { n_profiles: profs.len() as u64 - n_no_pres, n_no_pres, bad, platforms, found: Found::default() })
+}
+
+/// Check one file's order and, when a copy or the upcast report is wanted, mark it.
+fn process_file(path: &Path, dest: Option<&Path>, opts: &Opts) -> Result<FileResult, Box<dyn Error>> {
+    let mut fr = check_file(path, opts)?;
+    if dest.is_some() || opts.upcast_report.is_some() {
+        fr.found = mark_file(path, dest, &opts.upcast)?;
+    }
+    Ok(fr)
+}
+
+/// The four mark columns for rows `off..off + n`.
+fn mark_series(
+    src_pn: &[u32],
+    src_obs: &[Option<u32>],
+    outcome: &[Outcome],
+    is_upcast: &[bool],
+    off: usize,
+    n: usize,
+) -> Vec<Series> {
+    let r = off..off + n;
+    let oc: Vec<&str> = outcome[r.clone()].iter().map(|o| o.as_str()).collect();
+    vec![
+        Series::new(upcast::COL_SRC_PROFILE_NO.into(), &src_pn[r.clone()]),
+        Series::new(upcast::COL_SRC_OBSERVATION_NO.into(), &src_obs[r.clone()]),
+        Series::new(upcast::COL_OUTCOME.into(), oc),
+        Series::new(upcast::COL_IS_UPCAST.into(), &is_upcast[r]),
+    ]
+}
+
+/// Find the full casts of one file and, with `dest`, write its marked copy there.
+fn mark_file(path: &Path, dest: Option<&Path>, cfg: &UpcastConfig) -> Result<Found, Box<dyn Error>> {
+    let scan = || {
+        LazyFrame::scan_parquet(path, common::seq_scan_args())
+            .map_err(|e| format!("Cannot scan {}: {}", path.display(), e))
+    };
+    let empty = scan()?.slice(0, 0).collect()?;
+    let schema = empty.schema();
+    if let Some(c) = upcast::MARK_COLUMNS.iter().find(|c| schema.contains(c)) {
+        return Err(format!("already has the `{c}` column: it was marked before").into());
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    let filename = if schema.contains("filename") {
+        col("filename").cast(DataType::String)
+    } else {
+        lit(stem.as_str()).alias("filename")
+    };
+    let has_obs = schema.contains("observation_no");
+    let proj = scan()?
+        .select([
+            filename,
+            col("platform_code").cast(DataType::String),
+            col("profile_no").cast(DataType::UInt32),
+            opt_col(&schema, "profile_timestamp", DataType::Int64),
+            opt_col(&schema, "longitude", DataType::Float64),
+            opt_col(&schema, "latitude", DataType::Float64),
+            col("pres").cast(DataType::Float32),
+            opt_col(&schema, "observation_no", DataType::UInt32),
+            // Where a cast has valid temperature and salinity.
+            opt_col(&schema, "temp", DataType::Float64),
+            opt_col(&schema, "psal", DataType::Float64),
+        ])
+        .collect()?;
+    let (marks, found) = upcast::mark(&proj, cfg)?;
+    let Some(dest) = dest else { return Ok(found) };
+
+    let h = proj.height();
+    let pn = proj.column("profile_no")?.u32()?;
+    let src_pn: Vec<u32> = pn.into_iter().map(|v| v.unwrap_or(0)).collect();
+    let src_obs: Vec<Option<u32>> = if has_obs {
+        proj.column("observation_no")?.u32()?.into_iter().collect()
+    } else {
+        // No observation_no: number each record's rows 1..N in stored order.
+        let fname = proj.column("filename")?.str()?;
+        let pc = proj.column("platform_code")?.str()?;
+        let mut next: HashMap<(String, String, u32), u32> = HashMap::new();
+        (0..h)
+            .map(|i| {
+                let k = (fname.get(i).unwrap_or("").to_string(), pc.get(i).unwrap_or("").to_string(), src_pn[i]);
+                let n = next.entry(k).or_insert(0);
+                *n += 1;
+                Some(*n)
+            })
+            .collect()
+    };
+    drop(proj);
+
+    if let Some(dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
+    }
+    let empty = empty.hstack(&mark_series(&src_pn, &src_obs, &marks.outcome, &marks.is_upcast, 0, 0))?;
+    let out = std::fs::File::create(dest).map_err(|e| format!("Cannot create {}: {}", dest.display(), e))?;
+    let mut writer = ParquetWriter::new(out).set_parallel(false).batched(&empty.schema())?;
+    let step = common::chunk_rows();
+    let mut offset = 0usize;
+    while offset < h {
+        let count = step.min(h - offset);
+        let df = scan()?.slice(offset as i64, count as IdxSize).collect()?;
+        if df.height() != count {
+            return Err(format!("read {} rows at row {}, expected {}", df.height(), offset, count).into());
+        }
+        let mut df = df.hstack(&mark_series(&src_pn, &src_obs, &marks.outcome, &marks.is_upcast, offset, count))?;
+        // The read window may come in several chunks, the marks in one.
+        df.align_chunks();
+        writer.write_batch(&df)?;
+        offset += count;
+    }
+    if h == 0 {
+        writer.write_batch(&empty)?;
+    }
+    writer.finish()?;
+    Ok(found)
 }
 
 fn fmt_ts(ts_ms: Option<i64>) -> String {

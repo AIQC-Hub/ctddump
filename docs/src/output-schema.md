@@ -54,10 +54,26 @@ Details of the default `concat convert`:
 
 The pipeline scripts and the regional workflows merge with the default, so
 their merged Parquet files, and everything cleaned, de-duplicated, or
-summarised from them, are sorted by pressure. Pass `--no-pres-sort` to keep the
-acquisition order instead (see [`concat`](./commands/concat.md)). To find the
-profiles whose source order is not increasing in pressure, run
-[`checkpres`](./commands/checkpres.md) on the per-file Parquet before the merge.
+summarised from them, are sorted by pressure. Full down-and-up casts keep only
+their downcast: [`markpres`](./commands/markpres.md) marks the upcast before the
+merge, and [`droppres`](./commands/droppres.md) drops it during cleaning. Pass
+`--no-pres-sort` to keep the acquisition order instead (see
+[`concat`](./commands/concat.md)). To find the profiles whose source order is
+not increasing in pressure, run [`markpres`](./commands/markpres.md) with
+`--order-report` on the per-file Parquet before the merge.
+
+### The upcast mark columns
+
+Between `markpres` and `droppres`, every row carries four more columns. They
+are removed by `droppres`, so the cleaned and de-duplicated files have the
+schema above.
+
+| Column | Type | Meaning |
+|--------|------|---------|
+| `src_profile_no` | `u32` | the record's `profile_no` in the source file |
+| `src_observation_no` | `u32` | the level's `observation_no` in the source file: its stored order, which survives the merge's sort |
+| `upcast_outcome` | `String` | the record's outcome: `trimmed`, `dropped`, `kept_down`, `kept_up_only`, `kept_whole` or `sorted` |
+| `is_upcast` | `bool` | `true` for a level `droppres` drops |
 
 ## Data mode
 

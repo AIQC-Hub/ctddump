@@ -14,8 +14,8 @@ ctddump concat header  [OPTIONS] <src_dir> <output_file>
 
 By default the merge re-assigns `profile_no` and `observation_no` so that
 profile numbers are unique and sequential within each platform, and
-**sorts each profile's observations by increasing pressure**. Its behaviour
-is controlled by a few flags:
+**sorts each profile's observations by increasing pressure**. Its behaviour is
+controlled by a few flags:
 
 | Flag | Effect |
 |------|--------|
@@ -50,8 +50,19 @@ Every other column moves with its row.
 
 See [Row order and numbering](../output-schema.md#row-order-and-numbering) for
 the order each step produces. To list the profiles whose source order is not
-increasing in pressure, run [`checkpres`](./checkpres.md) on the same directory
+increasing in pressure, run [`markpres`](./markpres.md) on the same directory
 before merging.
+
+### Full casts
+
+Sorting a full down-and-up CTD cast by pressure interleaves its two passes.
+The merge itself does not tell them apart: run [`markpres`](./markpres.md) on
+the per-file Parquet first, merge its marked copies, and drop the upcasts with
+[`droppres`](./droppres.md) after the QC and region filters. The merge carries
+`markpres`'s four columns (`src_profile_no`, `src_observation_no`,
+`upcast_outcome`, `is_upcast`) like any other, so the marked levels are sorted
+with the rest until `droppres` drops them. On unmarked files, the merge's output
+is that of ctddump 0.37.2.
 
 ### Examples
 
@@ -73,6 +84,9 @@ ctddump concat convert --threads 1 ./parquet merged.parquet
 
 # Merge only a subset
 ctddump concat convert --pattern "AR_PR_CT_*.parquet" ./parquet merged.parquet
+
+# Merge the copies that markpres marked
+ctddump concat convert ./marked merged.parquet
 ```
 
 ## `concat header`

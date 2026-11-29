@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# summary_data.sh — build a per-unit summary page (Markdown or HTML) from the TSV
+# summary_data.sh: build a per-unit summary page (Markdown or HTML) from the TSV
 # reports produced by convert_data.sh / clean_data.sh / dedup_data.sh /
 # compare_data.sh, for the Arctic, Baltic, and Mediterranean seas. One page per
 # (region, product) unit, the same stems the other scripts use (e.g. nrt_ar_ar,
@@ -165,9 +165,12 @@ has_any_report() {  # <stem>
     "$REPORT/header/$s.yaml.tsv" \
     "$REPORT/convert/$s.parquet.tsv" \
     "$REPORT/convert/checkpres/$s.summary.tsv" \
+    "$REPORT/convert/upcast/$s.summary.tsv" \
     "$REPORT/clean/dropqc/$s.parquet.tsv" \
-    "$REPORT/clean/dropna/$s.parquet.tsv" \
     "$REPORT/clean/filter/$s.parquet.tsv" \
+    "$REPORT/clean/droppres/$s.parquet.tsv" \
+    "$REPORT/clean/droppres/$s.summary.tsv" \
+    "$REPORT/clean/dropna/$s.parquet.tsv" \
     "$REPORT/dedup/markdup/$s.parquet.tsv" \
     "$REPORT/dedup/dedup/$s.parquet.tsv"; do
     [[ -f "$f" ]] && return 0
@@ -189,6 +192,48 @@ do_summary() {  # <stem>
   ctddump report summary "$s" --report-dir "$REPORT" --out-dir "$OUT" \
     --format "$FORMAT" --title "$(title_for "$s")" \
     ${nargs[@]+"${nargs[@]}"} -o "$DEST/$s.$EXT"
+}
+
+# ---- Cross-product pages -------------------------------------------------
+# One page on the full down-and-up casts of every selected product that has
+# upcast reports: the casts droppres dropped from the cleaned data
+# ($REPORT/clean/droppres/), and from markpres ($REPORT/convert/upcast/) the
+# settings, the sweep and the casts to check (check.tsv) when present. Skipped when no product has them. When the
+# settings sweep exists (convert_data.sh sweep), a second page plots the records
+# whose outcome changes with the setting, reading their pressures from the
+# per-file Parquet under $OUT/convert/<region>/<product>/.
+parquet_dir_for() {  # <stem> -> the stem's per-file Parquet directory
+  case "$1" in
+    nrt_*_gl) local rc="${1#nrt_}"; rc="${rc%_gl}"; echo "$OUT/convert/$rc/gl" ;;
+    nrt_*)    local rc="${1#nrt_}"; rc="${rc%%_*}"; echo "$OUT/convert/$rc/$rc" ;;
+    cora_*)   echo "$OUT/convert/${1#cora_}/cora" ;;
+  esac
+}
+
+do_upcast_page() {  # <region...>
+  local -a args=()
+  local r s
+  for r in "$@"; do
+    for s in $(stems_for "$r"); do
+      [[ -f "$REPORT/clean/droppres/$s.summary.tsv" || -f "$REPORT/convert/upcast/$s.summary.tsv" ]] \
+        && args+=("$s=$(title_for "$s")")
+    done
+  done
+  if [[ ${#args[@]} -eq 0 ]]; then log "skip upcast page (no upcast reports)"; return 0; fi
+  mkdir -p "$DEST"; log "upcast page -> $DEST/upcast.$EXT"
+  ctddump report upcast --report-dir "$REPORT" --format "$FORMAT" \
+    --title "Full casts: downcasts kept, upcasts dropped" -o "$DEST/upcast.$EXT" "${args[@]}"
+
+  [[ -d "$REPORT/convert/upcast/sweep" ]] || return 0
+  local -a pargs=()
+  for r in "$@"; do
+    for s in $(stems_for "$r"); do
+      [[ -f "$REPORT/convert/upcast/$s.summary.tsv" ]] && pargs+=("$s=$(parquet_dir_for "$s")=$(title_for "$s")")
+    done
+  done
+  log "upcast plots -> $DEST/upcast-plots.$EXT"
+  ctddump report upcast-plots --report-dir "$REPORT" --format "$FORMAT" \
+    -o "$DEST/upcast-plots.$EXT" "${pargs[@]}"
 }
 
 # ---- Dispatch ------------------------------------------------------------
@@ -221,6 +266,7 @@ main() {
     for s in $(stems_for "$r"); do do_summary "$s"; done
   done
   REGION=""
+  do_upcast_page "${regions[@]}"
   log "done."
 }
 

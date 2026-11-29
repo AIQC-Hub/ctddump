@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use clap::Parser;
 
 pub mod batch;
-pub mod checkpres;
 pub mod cli;
 pub mod compare;
 pub mod concat;
@@ -12,12 +11,15 @@ pub mod convert;
 pub mod dedup;
 pub mod dropna;
 pub mod dropqc;
+pub mod droppres;
 pub mod dupkey;
 pub mod filter;
 pub mod header;
 pub mod markdup;
+pub mod markpres;
 pub mod report;
 pub mod sqlite;
+pub mod upcast;
 
 use cli::{Cli, Commands, ConvertFormat, BatchSubcommand, BatchConvertFormat, BatchHeaderFormat, HeaderFormat, ConcatSubcommand, ReportSubcommand, FilterMode};
 use concat::ConcatConfig;
@@ -40,10 +42,45 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
         Commands::Convert { format } => dispatch_convert(format),
         Commands::Batch { subcommand } => dispatch_batch(subcommand),
         Commands::Header { format } => dispatch_header(format),
-        Commands::Checkpres { pattern, min_drop, pres_qc, threads, src, out_prefix } => {
-            let opts = checkpres::Opts { pattern, min_drop, pres_qc, threads };
-            checkpres::run(&src, &out_prefix, &opts)?;
-            Ok(Config { module: "checkpres".to_string(), target: "parquet".to_string(), args: vec![] })
+        Commands::Markpres {
+            pattern, min_drop, pres_qc, threads, upcast, min_upcast_levels, min_upcast_rise, min_upcast_dbar,
+            order_report, upcast_report, src, dest,
+        } => {
+            check_upcast_settings(min_upcast_rise, min_upcast_dbar)?;
+            let opts = markpres::Opts {
+                pattern,
+                min_drop,
+                pres_qc,
+                threads,
+                upcast: upcast::UpcastConfig {
+                    mode: upcast,
+                    min_levels: min_upcast_levels,
+                    min_rise: min_upcast_rise,
+                    min_dbar: min_upcast_dbar,
+                },
+                order_report,
+                upcast_report,
+            };
+            markpres::run(&src, dest.as_deref(), &opts)?;
+            Ok(Config { module: "markpres".to_string(), target: "parquet".to_string(), args: vec![] })
+        }
+        Commands::Droppres { report, src, dest } => {
+            droppres::run(&src, &dest, report.as_deref())?;
+            Ok(Config { module: "droppres".to_string(), target: "parquet".to_string(), args: vec![] })
+        }
+        Commands::UpcastRecount { measures, prefix, min_upcast_levels, min_upcast_rise, min_upcast_dbar } => {
+            check_upcast_settings(min_upcast_rise, min_upcast_dbar)?;
+            let cfg = upcast::UpcastConfig {
+                mode: upcast::UpcastMode::Drop,
+                min_levels: min_upcast_levels,
+                min_rise: min_upcast_rise,
+                min_dbar: min_upcast_dbar,
+            };
+            let mut found = upcast::recount(&measures, &cfg)?;
+            let dropped: u64 = found.casts.iter().map(|c| c.n_dropped).sum();
+            eprintln!("Upcasts: {} cast(s) marked, {} level(s) to drop.", found.casts.len(), dropped);
+            upcast::write_reports(&prefix, Some(&cfg), &mut found, true)?;
+            Ok(Config { module: "upcast-recount".to_string(), target: "tsv".to_string(), args: vec![] })
         }
         Commands::Concat { subcommand } => dispatch_concat(subcommand),
         Commands::Report { subcommand } => dispatch_report(subcommand),
@@ -272,6 +309,16 @@ fn dispatch_header(format: HeaderFormat) -> Result<Config, Box<dyn Error>> {
     }
 }
 
+fn check_upcast_settings(min_upcast_rise: f64, min_upcast_dbar: f64) -> Result<(), Box<dyn Error>> {
+    if !(0.0..=1.0).contains(&min_upcast_rise) {
+        return Err(format!("--min-upcast-rise must be between 0 and 1, got {}", min_upcast_rise).into());
+    }
+    if min_upcast_dbar.is_nan() || min_upcast_dbar < 0.0 {
+        return Err(format!("--min-upcast-dbar must be 0 or more, got {}", min_upcast_dbar).into());
+    }
+    Ok(())
+}
+
 fn dispatch_concat(subcommand: ConcatSubcommand) -> Result<Config, Box<dyn Error>> {
     match subcommand {
         ConcatSubcommand::Convert { src_dir, output, pattern, no_renumber, no_pres_sort, keep_na_pres, threads } => {
@@ -315,6 +362,45 @@ fn dispatch_report(subcommand: ReportSubcommand) -> Result<Config, Box<dyn Error
                 },
             )?;
             Ok(Config { module: "report".to_string(), target: "summary".to_string(), args: vec![] })
+        }
+        ReportSubcommand::Upcast { stems, report_dir, format, title, check, output } => {
+            let stems: Vec<(String, String)> = stems
+                .iter()
+                .map(|s| match s.split_once('=') {
+                    Some((stem, label)) => (stem.to_string(), label.to_string()),
+                    None => (s.clone(), s.clone()),
+                })
+                .collect();
+            report::upcast::run(report::upcast::Opts {
+                report_dir: &report_dir,
+                format,
+                title: title.as_deref(),
+                stems: &stems,
+                check: check.as_deref(),
+                output: output.as_deref(),
+            })?;
+            Ok(Config { module: "report".to_string(), target: "upcast".to_string(), args: vec![] })
+        }
+        ReportSubcommand::UpcastPlots { products, report_dir, format, title, per_comparison, output } => {
+            let mut parsed = Vec::new();
+            for p in &products {
+                let mut parts = p.splitn(3, '=');
+                let stem = parts.next().unwrap_or_default().to_string();
+                let Some(dir) = parts.next() else {
+                    return Err(format!("expected STEM=DIR[=LABEL], got '{p}'").into());
+                };
+                let label = parts.next().map_or_else(|| stem.clone(), str::to_string);
+                parsed.push(report::upcast_plots::Product { stem, parquet_dir: dir.into(), label });
+            }
+            report::upcast_plots::run(report::upcast_plots::Opts {
+                report_dir: &report_dir,
+                format,
+                title: title.as_deref(),
+                products: &parsed,
+                per_comparison,
+                output: output.as_deref(),
+            })?;
+            Ok(Config { module: "report".to_string(), target: "upcast-plots".to_string(), args: vec![] })
         }
     }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# convert_data.sh — convert the CTD source NetCDF (fetched by download_data.sh)
+# convert_data.sh: convert the CTD source NetCDF (fetched by download_data.sh)
 # to Parquet (data) and YAML (metadata) with ctddump, for the Arctic, Baltic,
 # and Mediterranean seas: batch-convert, merge, export + merge headers, and
 # summarise.
@@ -9,11 +9,28 @@
 #   scripts/convert_data.sh [options] [command] [region ...]
 #
 # Commands:
-#   process     Convert + merge Parquet, export + merge headers.
-#   report      Summarise the merged Parquet/YAML outputs as TSV, and check the
-#               pressure order of the per-file Parquet (ctddump checkpres).
+#   process     Convert to per-file Parquet, mark it (ctddump markpres: the
+#               pressure order and the upcasts of full casts), merge the marked
+#               copies, and export + merge headers.
+#   report      Summarise the merged Parquet/YAML outputs as TSV.
 #   all         process, then report.  (default)
+#   merge       Only mark and merge the per-file Parquet that `process` already
+#               wrote (no NetCDF conversion, no headers). Use it after updating
+#               ctddump.
+#   sweep       Optional, and not part of `all`: only needed to choose the upcast
+#               thresholds. Decides the upcasts again at the defaults and with one
+#               setting changed at a time (--min-upcast-levels, --min-upcast-rise,
+#               --min-upcast-dbar) and writes the upcast reports of each setting
+#               to $REPORT/convert/upcast/sweep/L<levels>_R<rise>_D<dbar>/. It
+#               reads the measures markpres wrote
+#               ($REPORT/convert/upcast/<stem>.measures.tsv) with
+#               `ctddump upcast-recount`, so it takes seconds.
 #   help        Show this help.
+#
+# The marked copies of the per-file Parquet go to $OUT/convert/marked/, and
+# carry four columns (src_profile_no, src_observation_no, upcast_outcome,
+# is_upcast) through the merge. clean_data.sh's droppres drops the marked
+# upcast levels and removes the columns.
 #
 # Regions:  arctic  baltic  mediterranean   (default: all three; "all" also works)
 #
@@ -34,11 +51,14 @@
 #                     for meaningful wall times pair it with --sequential.
 #   --time-log FILE   Write the --time measurements to FILE (implies --time),
 #                     so the screen keeps only the normal progress output.
+#   --sweep-levels "N ..."  levels tried by `sweep`        (default: "3 5 10")
+#   --sweep-rises "F ..."   rises tried by `sweep`         (default: "0.3 0.5 0.8")
+#   --sweep-dbars "F ..."   floors (dbar) tried by `sweep` (default: "2 5 10")
 #   -y, --yes         Skip the confirmation prompt and start immediately.
 #   -h, --help        Show this help.
 #
-# By default each (region, product) unit — the regional NRT, the Global (GL), and
-# the CORA product of every selected region — runs in parallel, one worker per
+# By default each (region, product) unit (the regional NRT, the Global (GL), and
+# the CORA product of every selected region) runs in parallel, one worker per
 # unit. Each ctddump call within a unit still uses -t/--threads worker threads.
 #
 # Requires: ctddump on PATH, and the source NetCDF in <src> (see download_data.sh).
@@ -57,6 +77,11 @@ ASSUME_YES=0
 PARALLEL=unit   # unit | region | none
 TIMING=0        # 1 → wrap each ctddump step in GNU time (--time)
 TIME_LOG=       # non-empty → write timing lines here, not to stderr (--time-log)
+SWEEP_LEVELS="3 5 10"      # sweep: --min-upcast-levels values
+SWEEP_RISES="0.3 0.5 0.8"  # sweep: --min-upcast-rise values
+SWEEP_DBARS="2 5 10"       # sweep: --min-upcast-dbar values
+# The defaults the sweep holds fixed while it changes one setting (ctddump's own).
+SWEEP_DEFAULT_LEVELS=5 SWEEP_DEFAULT_RISE=0.5 SWEEP_DEFAULT_DBAR=5
 
 # ---- Parse options -------------------------------------------------------
 # Options may appear anywhere; the remaining words are the command and regions.
@@ -78,6 +103,12 @@ while [[ $# -gt 0 ]]; do
     --time)       TIMING=1; shift ;;
     --time-log)   TIME_LOG="${2:?--time-log requires a file}"; TIMING=1; shift 2 ;;
     --time-log=*) TIME_LOG="${1#*=}"; TIMING=1; shift ;;
+    --sweep-levels) SWEEP_LEVELS="${2:?--sweep-levels requires a value}"; shift 2 ;;
+    --sweep-levels=*) SWEEP_LEVELS="${1#*=}"; shift ;;
+    --sweep-rises) SWEEP_RISES="${2:?--sweep-rises requires a value}"; shift 2 ;;
+    --sweep-rises=*) SWEEP_RISES="${1#*=}"; shift ;;
+    --sweep-dbars) SWEEP_DBARS="${2:?--sweep-dbars requires a value}"; shift 2 ;;
+    --sweep-dbars=*) SWEEP_DBARS="${1#*=}"; shift ;;
     -y|--yes)     ASSUME_YES=1; shift ;;
     -h|--help)    usage; exit 0 ;;
     --)           shift; ARGS+=("$@"); break ;;
@@ -206,6 +237,10 @@ show_config() {  # <cmd> <region...>
     echo "  chunk   : ${CHUNK_ROWS:-default}"
     echo "  mode    : $mode"
     echo "  timing  : $timing_desc"
+    if [[ "$cmd" == sweep ]]; then
+      local nset; nset=$(sweep_settings | wc -l)
+      echo "  sweep   : from markpres's measures, $nset settings per product (seconds)"
+    fi
     echo "Run with -h/--help to see all options."
   } >&2
 }
@@ -230,10 +265,20 @@ convert() {  # <format> <src_dir> <out_dir>
   measure "convert $1" ctddump batch convert "$1" --threads "$THREADS" --output "$3" "$2"
 }
 
-merge() {  # <src_dir> <out_file>
-  mkdir -p "$(dirname "$2")"
-  log "merge: $1 -> $2"
-  measure "merge ${2##*/}" ctddump concat convert --threads "$THREADS" "$1" "$2"
+# Mark the per-file Parquet (<src_dir>) into <marked_dir>, then merge the marked
+# copies into <out_file>. markpres writes the pressure-order report to
+# $REPORT/convert/checkpres/<stem>.*.tsv and the casts it marked, with the
+# measures the sweep reads, to $REPORT/convert/upcast/<stem>.*.tsv.
+mark_merge() {  # <src_dir> <marked_dir> <out_file>
+  local stem; stem=$(basename "$3" .parquet)
+  # Stale copies from an earlier run would be merged too.
+  rm -rf "$2"
+  mkdir -p "$(dirname "$3")" "$REPORT/convert/checkpres" "$REPORT/convert/upcast"
+  log "markpres: $1 -> $2 (reports: $REPORT/convert/{checkpres,upcast}/$stem.*.tsv)"
+  measure "markpres $stem" ctddump markpres --threads "$THREADS" \
+    --order-report "$REPORT/convert/checkpres/$stem" --upcast-report "$REPORT/convert/upcast/$stem" "$1" "$2"
+  log "merge: $2 -> $3"
+  measure "merge ${3##*/}" ctddump concat convert --threads "$THREADS" "$2" "$3"
 }
 
 header_nrt() {  # <pattern> <src_dir> <out_dir>
@@ -259,13 +304,6 @@ report_parquet() {  # <src_file> <out_tsv> -- platform-level summary of a merged
   mkdir -p "$(dirname "$2")"
   log "report parquet: $1 -> $2"
   measure "report ${2##*/}" ctddump report parquet --level platform "$1" "$2"
-}
-
-report_checkpres() {  # <src_dir> <out_prefix> -- pressure order of the per-file Parquet
-  [[ -d "$1" ]] || { log "skip checkpres (missing $1)"; return 0; }
-  mkdir -p "$(dirname "$2")"
-  log "checkpres: $1 -> $2.*.tsv"
-  measure "checkpres ${2##*/}" ctddump checkpres --threads "$THREADS" "$1" "$2"
 }
 
 report_yaml() {  # <src_file> <out_tsv> -- summary of a merged header YAML
@@ -307,19 +345,19 @@ process_unit() {  # <region> <product: regional|gl|cora>
     regional)
       local rcu; rcu=$(printf '%s' "$rc" | tr '[:lower:]' '[:upper:]')
       convert    "nrt_$rc"          "$SRC" "$P/$rc/$rc"
-      merge      "$P/$rc/$rc"              "$P/nrt_${rc}_${rc}.parquet"
+      mark_merge "$P/$rc/$rc" "$P/marked/$rc/$rc" "$P/nrt_${rc}_${rc}.parquet"
       header_nrt "${rcu}_PR_CT_*.nc" "$nrt" "$H/$rc/$rc"
       merge_hdr  "$H/$rc/$rc"              "$H/nrt_${rc}_${rc}.yaml"
       ;;
     gl)
       convert    nrt_gl          "$nrt" "$P/$rc/gl"
-      merge      "$P/$rc/gl"             "$P/nrt_${rc}_gl.parquet"
+      mark_merge "$P/$rc/gl" "$P/marked/$rc/gl" "$P/nrt_${rc}_gl.parquet"
       header_nrt "GL_PR_CT_*.nc" "$nrt" "$H/$rc/gl"
       merge_hdr  "$H/$rc/gl"             "$H/nrt_${rc}_gl.yaml"
       ;;
     cora)
       convert     cora          "$cora" "$P/$rc/cora"
-      merge       "$P/$rc/cora"          "$P/cora_${rc}.parquet"
+      mark_merge  "$P/$rc/cora" "$P/marked/$rc/cora" "$P/cora_${rc}.parquet"
       header_cora "$cora"                "$H/$rc/cora"
       merge_hdr   "$H/$rc/cora"          "$H/cora_${rc}.yaml"
       ;;
@@ -329,10 +367,10 @@ process_unit() {  # <region> <product: regional|gl|cora>
 # ---- Per-unit reports (summaries of the merged outputs) ------------------
 # Parquet reports use the platform level. Parquet-data summaries land in
 # $REPORT/convert/ and header (YAML) summaries in $REPORT/header/, each named
-# after its source with a .parquet.tsv / .yaml.tsv suffix. The pressure-order
-# check reads the per-file Parquet the merge was built from (the merge sorts by
-# pressure, so the merged file cannot show it) and writes
-# $REPORT/convert/checkpres/<stem>.{profiles,platforms,summary}.tsv.
+# after its source with a .parquet.tsv / .yaml.tsv suffix. (markpres, run by
+# `process` before the merge, writes the pressure order of the per-file Parquet
+# to $REPORT/convert/checkpres/ and the full casts it marked to
+# $REPORT/convert/upcast/.)
 # (clean_data.sh writes its reports under $REPORT/clean/, dedup_data.sh under
 # $REPORT/dedup/.)
 
@@ -348,7 +386,61 @@ report_unit() {  # <region> <product: regional|gl|cora>
   esac
   report_parquet "$P/$stem.parquet" "$RC/$stem.parquet.tsv"
   report_yaml    "$H/$stem.yaml"    "$RH/$stem.yaml.tsv"
-  report_checkpres "$P/$rc/$sub"    "$RC/checkpres/$stem"
+}
+
+merge_unit() {  # <region> <product: regional|gl|cora> -- mark and merge only, from existing per-file Parquet
+  local r="$1" prod="$2" rc _nrtdir _corasub
+  read -r rc _nrtdir _corasub <<<"$(region_meta "$r")"
+  local P="$OUT/convert" sub out
+  case "$prod" in
+    regional) sub="$rc"; out="$P/nrt_${rc}_${rc}.parquet" ;;
+    gl)       sub=gl;    out="$P/nrt_${rc}_gl.parquet" ;;
+    cora)     sub=cora;  out="$P/cora_${rc}.parquet" ;;
+  esac
+  [[ -d "$P/$rc/$sub" ]] || { log "skip merge (missing $P/$rc/$sub)"; return 0; }
+  mark_merge "$P/$rc/$sub" "$P/marked/$rc/$sub" "$out"
+}
+
+# ---- Upcast settings sweep (sweep command) --------------------------------
+# Decide the unit's upcasts again at the defaults and with one setting changed
+# at a time, from the measures markpres wrote (ctddump upcast-recount). report
+# upcast and report upcast-plots pick the reports up from
+# $REPORT/convert/upcast/sweep/.
+sweep_settings() {  # -> "levels rise dbar" lines: the defaults, then one change each
+  local L="$SWEEP_DEFAULT_LEVELS" R="$SWEEP_DEFAULT_RISE" D="$SWEEP_DEFAULT_DBAR" v
+  echo "$L $R $D"
+  for v in $SWEEP_LEVELS; do [[ "$v" == "$L" ]] || echo "$v $R $D"; done
+  for v in $SWEEP_RISES;  do [[ "$v" == "$R" ]] || echo "$L $v $D"; done
+  for v in $SWEEP_DBARS;  do [[ "$v" == "$D" ]] || echo "$L $R $v"; done
+}
+
+sweep_unit() {  # <region> <product: regional|gl|cora>
+  local r="$1" prod="$2" rc _nrtdir _corasub
+  read -r rc _nrtdir _corasub <<<"$(region_meta "$r")"
+  local P="$OUT/convert" stem sub
+  case "$prod" in
+    regional) stem="nrt_${rc}_${rc}"; sub="$rc" ;;
+    gl)       stem="nrt_${rc}_gl";    sub=gl ;;
+    cora)     stem="cora_${rc}";      sub=cora ;;
+  esac
+  local measures="$REPORT/convert/upcast/$stem.measures.tsv"
+  if [[ ! -f "$measures" ]]; then
+    # No per-file Parquet (e.g. the unpublished Baltic GL): nothing was marked.
+    if ! compgen -G "$P/$rc/$sub/*.parquet" > /dev/null; then
+      log "skip sweep $stem (no per-file Parquet in $P/$rc/$sub)"; return 0
+    fi
+    log "sweep $stem: $measures not found; run \`merge\` first"
+    return 1
+  fi
+  local l f d pre
+  while read -r l f d; do
+    pre="$REPORT/convert/upcast/sweep/L${l}_R${f}_D${d}/$stem"
+    mkdir -p "$(dirname "$pre")"
+    log "sweep $stem: levels $l, rise $f, floor $d dbar"
+    ctddump upcast-recount \
+      --min-upcast-levels "$l" --min-upcast-rise "$f" --min-upcast-dbar "$d" \
+      "$measures" "$pre" || return 1
+  done < <(sweep_settings)
 }
 
 # ---- Dispatch ------------------------------------------------------------
@@ -366,6 +458,8 @@ run_unit() {  # <cmd> <region> <product>
     process) process_unit "$r" "$p" ;;
     report)  report_unit "$r" "$p" ;;
     all)     process_unit "$r" "$p"; report_unit "$r" "$p" ;;
+    sweep)   sweep_unit "$r" "$p" ;;
+    merge)   merge_unit "$r" "$p" ;;
   esac
 }
 
@@ -432,7 +526,7 @@ main() {
 
   case "$cmd" in
     -h|--help|help) usage; return 0 ;;
-    process|report|all) ;;
+    process|report|all|merge|sweep) ;;
     *) echo "Unknown command: $cmd" >&2; usage; return 1 ;;
   esac
 

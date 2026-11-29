@@ -1,0 +1,1139 @@
+//! Find the full down-and-up CTD casts and mark their upcasts (`markpres`).
+//!
+//! `concat convert` joins the records of one platform, time and position into one
+//! profile and sorts it by pressure. For a full cast, a downcast to depth and an
+//! upcast back to the surface, that sort interleaves the two passes. The casts can
+//! only be found in the stored order, so `markpres` finds them in the per-file
+//! Parquet and marks every row ([`mark`], [`MARK_COLUMNS`]); the merge carries the
+//! marks through its sort, and `droppres` drops the marked rows later, after the
+//! region and QC filters, so its counts describe the data that is kept.
+//!
+//! A **record** is one `(filename, platform_code, profile_no)` of the per-file
+//! input, read in stored row order. A **group** is the set of records that share
+//! `(filename, platform_code, profile_timestamp, longitude, latitude)`: the
+//! records `concat` would join, kept apart by file. Only levels with a finite
+//! pressure enter the classification.
+//!
+//! For a record with deepest level at index `k` (the first one, on ties) and
+//! pressure span `pres_max - pres_min`, with `L = min_upcast_levels`,
+//! `R = min_upcast_rise` and `D = min_upcast_dbar`:
+//!
+//! - the **rise** is how far the levels after `k` come back up: `pres_max` minus
+//!   the shallowest of them; the **descent** is how far the levels before `k` go
+//!   down to it: `pres_max` minus the shallowest of them;
+//! - the **tail** (levels after `k`) is an upcast when it has at least `L`
+//!   levels and its rise is at least `R × span` and at least `D` dbar;
+//! - the **head** (levels before `k`) is a downcast when it has at least `L`
+//!   levels and its descent is at least `R × span` and at least `D` dbar.
+//!
+//! A record is a **full cast** when its head is a downcast and its tail an
+//! upcast: the levels after `k` are dropped. Otherwise it is **down** when its
+//! tail is not an upcast (the deepest level is at or near the end) and it starts
+//! shallower than its deepest level, and **up** when its head is not a downcast
+//! (the deepest level is at or near the start) and it ends shallower than its
+//! deepest level. A short record that fits both (too few levels on either side
+//! of the deepest one) is neither.
+//! A trimmed full cast counts as down. A group with at least one down and one up
+//! record is a **split cast**: its up records are dropped whole. A group with up
+//! records and no down record keeps them (they are the only copy) and is counted
+//! as `up_only`. Everything else is untouched.
+//!
+//! Every record the step looks at (every record of a group in which some record
+//! has levels after its deepest; no other group can be handled, at any setting)
+//! gets a [`MeasureRow`] with the measures above, its class and its outcome, so
+//! the thresholds can be checked against the distributions
+//! (`<prefix>.measures.tsv`). The measures do not depend on the settings, so
+//! [`recount`] decides the same records again at other settings from that TSV
+//! alone, without merging again.
+
+use std::collections::{BTreeMap, HashMap};
+use std::error::Error;
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use chrono::DateTime;
+use polars::prelude::*;
+
+/// What `markpres` does with the upcast of a full cast.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum UpcastMode {
+    /// Mark the upcast to be dropped, keeping the downcast (default).
+    Drop,
+    /// Mark nothing: both passes are kept and sorted together (ctddump <= 0.37.2).
+    Keep,
+}
+
+impl UpcastMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpcastMode::Drop => "drop",
+            UpcastMode::Keep => "keep",
+        }
+    }
+}
+
+/// Default for `min_upcast_levels`.
+pub const DEFAULT_MIN_LEVELS: usize = 5;
+/// Default for `min_upcast_rise`.
+pub const DEFAULT_MIN_RISE: f64 = 0.5;
+/// Default for `min_upcast_dbar`.
+pub const DEFAULT_MIN_DBAR: f64 = 5.0;
+
+/// Upcast detection settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UpcastConfig {
+    pub mode: UpcastMode,
+    /// Fewest levels a pass needs to count as a downcast or an upcast.
+    pub min_levels: usize,
+    /// Smallest rise (or descent) of a pass, as a fraction of the record's span.
+    pub min_rise: f64,
+    /// Smallest rise (or descent) of a pass, in dbar.
+    pub min_dbar: f64,
+}
+
+impl Default for UpcastConfig {
+    fn default() -> Self {
+        UpcastConfig {
+            mode: UpcastMode::Drop,
+            min_levels: DEFAULT_MIN_LEVELS,
+            min_rise: DEFAULT_MIN_RISE,
+            min_dbar: DEFAULT_MIN_DBAR,
+        }
+    }
+}
+
+/// The shape of one record's stored pressures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// A downcast and an upcast in one record; keep levels `0..=k` (indices into
+    /// the finite pressures).
+    FullCast { k: usize },
+    /// Deepest level at or near the end, starting shallower than it.
+    Down,
+    /// Deepest level at or near the start, ending shallower than it.
+    Up,
+    /// Anything else (constant, too short, or neither pattern).
+    Other,
+}
+
+/// The measures the rule uses for one record (finite pressures, stored order).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Measures {
+    /// Levels with a finite pressure.
+    pub n: usize,
+    /// Index of the deepest level (the first one, on ties), into those levels.
+    pub k: usize,
+    /// Levels after the deepest one.
+    pub n_after: usize,
+    pub first: f32,
+    pub last: f32,
+    pub min: f32,
+    pub max: f32,
+    /// `max` minus the shallowest level before `k` (0 when there is none), dbar.
+    pub descent: f64,
+    /// `max` minus the shallowest level after `k` (0 when there is none), dbar.
+    pub rise: f64,
+    /// The shallowest level before `k`, and after it (`None` when there is none).
+    pub min_before: Option<f32>,
+    pub min_after: Option<f32>,
+    pub shape: Shape,
+}
+
+impl Measures {
+    pub fn span(&self) -> f64 {
+        self.max as f64 - self.min as f64
+    }
+    /// Descent as a share of the span (NaN for a constant record).
+    pub fn descent_share(&self) -> f64 {
+        if self.span() > 0.0 { self.descent / self.span() } else { f64::NAN }
+    }
+    /// Rise as a share of the span (NaN for a constant record).
+    pub fn rise_share(&self) -> f64 {
+        if self.span() > 0.0 { self.rise / self.span() } else { f64::NAN }
+    }
+    /// `down`, `up`, `full` (a full cast in one record) or `neither`.
+    pub fn class(&self) -> &'static str {
+        match self.shape {
+            Shape::FullCast { .. } => "full",
+            Shape::Down => "down",
+            Shape::Up => "up",
+            Shape::Other => "neither",
+        }
+    }
+}
+
+/// Build the measures from the values the measures TSV keeps (no shape yet).
+/// The descent and rise are computed from the shallowest levels exactly as
+/// [`measure`] computes them, so a record read back from the TSV classifies the
+/// same way as from its pressures.
+#[allow(clippy::too_many_arguments)]
+pub fn measures_from(
+    n: usize,
+    k: usize,
+    first: f32,
+    last: f32,
+    min: f32,
+    max: f32,
+    min_before: Option<f32>,
+    min_after: Option<f32>,
+) -> Measures {
+    Measures {
+        n,
+        k,
+        n_after: n.saturating_sub(k + 1),
+        first,
+        last,
+        min,
+        max,
+        descent: min_before.map_or(0.0, |b| max as f64 - b as f64),
+        rise: min_after.map_or(0.0, |a| max as f64 - a as f64),
+        min_before,
+        min_after,
+        shape: Shape::Other,
+    }
+}
+
+/// Measure and classify a record from its finite pressures in stored order.
+/// `None` for a record without any.
+pub fn measure(pres: &[f32], cfg: &UpcastConfig) -> Option<Measures> {
+    let n = pres.len();
+    if n == 0 {
+        return None;
+    }
+    let (mut k, mut pmax, mut pmin) = (0usize, pres[0], pres[0]);
+    for (i, &v) in pres.iter().enumerate() {
+        if v > pmax {
+            pmax = v;
+            k = i;
+        }
+        pmin = pmin.min(v);
+    }
+    let shallowest = |s: &[f32]| s.iter().copied().reduce(f32::min);
+    let mut m = measures_from(n, k, pres[0], pres[n - 1], pmin, pmax, shallowest(&pres[..k]), shallowest(&pres[k + 1..]));
+    set_shape(&mut m, cfg);
+    Some(m)
+}
+
+/// Classify a record from its measures at the given settings.
+pub fn set_shape(m: &mut Measures, cfg: &UpcastConfig) {
+    m.shape = Shape::Other;
+    let span = m.span();
+    if span <= 0.0 {
+        return;
+    }
+    let need = (cfg.min_rise * span).max(cfg.min_dbar);
+    // A pass has at least one level, whatever min_levels says.
+    let levels = cfg.min_levels.max(1);
+    let tail_up = m.n_after >= levels && m.rise >= need;
+    let head_down = m.k >= levels && m.descent >= need;
+    m.shape = if head_down && tail_up {
+        Shape::FullCast { k: m.k }
+    } else {
+        let down = !tail_up && m.first < m.max;
+        let up = !head_down && m.last < m.max;
+        match (down, up) {
+            (true, false) => Shape::Down,
+            (false, true) => Shape::Up,
+            // Neither, or a short record that fits both (deepest in the middle,
+            // too few levels on either side to tell): leave it alone.
+            _ => Shape::Other,
+        }
+    };
+}
+
+/// Classify a record from its finite pressures in stored order.
+pub fn classify(pres: &[f32], cfg: &UpcastConfig) -> Shape {
+    measure(pres, cfg).map_or(Shape::Other, |m| m.shape)
+}
+
+/// How a handled cast was classified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CastCase {
+    /// A full cast in one record: its upcast levels were dropped.
+    OneRecord,
+    /// A downcast and an upcast in separate records: the up records were dropped.
+    SplitRecords,
+    /// Up records only: kept and sorted as before.
+    UpOnly,
+    /// A full cast in one record or split over records, kept whole because
+    /// temperature or salinity has valid values only in the upcast.
+    KeptWhole,
+}
+
+impl CastCase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CastCase::OneRecord => "one_record",
+            CastCase::SplitRecords => "split_records",
+            CastCase::UpOnly => "up_only",
+            CastCase::KeptWhole => "kept_whole",
+        }
+    }
+}
+
+/// One handled cast (one group), for the profiles TSV.
+#[derive(Debug, Clone)]
+pub struct CastRow {
+    pub filename: String,
+    pub platform_code: String,
+    /// Every record of the group, in input order.
+    pub profile_nos: Vec<u32>,
+    /// Records dropped whole (the up records of a split cast).
+    pub dropped_profile_nos: Vec<u32>,
+    pub ts_ms: Option<i64>,
+    pub lon: f64,
+    pub lat: f64,
+    pub case: CastCase,
+    pub n_kept: u64,
+    pub n_dropped: u64,
+    /// Pressure range of the kept levels (finite pressures only).
+    pub pres_min: f32,
+    pub pres_max: f32,
+    /// Deepest pressure of the cast, over all its records.
+    pub pres_deepest: f32,
+    /// Rise of the upcast record (the trimmed record of a full cast, or the up
+    /// record with the largest rise), in dbar and as a share of its span.
+    pub rise_dbar: f64,
+    pub rise_share: f64,
+}
+
+/// What the step did to one record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Left alone: sorted as before.
+    Sorted,
+    /// A full cast in one record: the levels after the deepest were dropped.
+    Trimmed,
+    /// An up record of a split cast: dropped whole.
+    Dropped,
+    /// A down record of a split cast: kept.
+    KeptDown,
+    /// An up record of a group without a down record: kept.
+    KeptUpOnly,
+    /// A record of a cast kept whole: dropping the upcast would leave no valid
+    /// temperature or salinity in the cast.
+    KeptWhole,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Sorted => "sorted",
+            Outcome::Trimmed => "trimmed",
+            Outcome::Dropped => "dropped",
+            Outcome::KeptDown => "kept_down",
+            Outcome::KeptUpOnly => "kept_up_only",
+            Outcome::KeptWhole => "kept_whole",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Outcome> {
+        [Outcome::Sorted, Outcome::Trimmed, Outcome::Dropped, Outcome::KeptDown, Outcome::KeptUpOnly, Outcome::KeptWhole]
+            .into_iter()
+            .find(|o| o.as_str() == s)
+    }
+}
+
+/// The measures of one record the step looked at, for the measures TSV.
+#[derive(Debug, Clone)]
+pub struct MeasureRow {
+    pub filename: String,
+    pub platform_code: String,
+    pub profile_no: u32,
+    pub ts_ms: Option<i64>,
+    pub lon: f64,
+    pub lat: f64,
+    /// Stored rows of the record (after the missing-pressure filter, when on).
+    pub n_obs: usize,
+    /// Stored rows after the deepest level: the rows a trim drops.
+    pub n_rows_after: usize,
+    pub m: Measures,
+    pub valid: Valid,
+    pub outcome: Outcome,
+}
+
+/// Everything the step found: the casts handled and the records looked at.
+#[derive(Debug, Default)]
+pub struct Found {
+    pub casts: Vec<CastRow>,
+    pub measures: Vec<MeasureRow>,
+}
+
+impl Found {
+    pub fn extend(&mut self, o: Found) {
+        self.casts.extend(o.casts);
+        self.measures.extend(o.measures);
+    }
+}
+
+/// Rows of one record, in stored order.
+struct Record {
+    profile_no: u32,
+    rows: Vec<usize>,
+}
+
+/// Valid (present, not NaN) temperature and salinity values among the levels
+/// of a record that have a pressure: down to and including the deepest level
+/// (`*_down`, what a trim keeps) and after it (`*_up`, what a trim drops).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Valid {
+    pub temp_down: usize,
+    pub temp_up: usize,
+    pub psal_down: usize,
+    pub psal_up: usize,
+}
+
+impl Valid {
+    /// `[(down, up)]` for temperature and salinity.
+    fn pairs(&self) -> [(usize, usize); 2] {
+        [(self.temp_down, self.temp_up), (self.psal_down, self.psal_up)]
+    }
+}
+
+/// One record of a group, as the decision sees it.
+#[derive(Debug, Clone)]
+pub struct RecInfo {
+    pub profile_no: u32,
+    /// Stored rows of the record.
+    pub n_obs: usize,
+    /// Stored rows after the deepest level (0 without a finite pressure).
+    pub n_rows_after: usize,
+    /// `None` for a record without a finite pressure.
+    pub m: Option<Measures>,
+    /// Valid temperature and salinity, before and after the deepest level.
+    pub valid: Valid,
+}
+
+/// The group key shared by the records `concat` would join, kept apart by file.
+#[derive(Debug, Clone)]
+pub struct GroupMeta {
+    pub filename: String,
+    pub platform_code: String,
+    pub ts_ms: Option<i64>,
+    pub lon: f64,
+    pub lat: f64,
+}
+
+/// Classify the records of one group at `cfg` (setting each one's shape) and
+/// decide what happens to each. A trimmed full cast counts as down. A cast
+/// whose kept levels would hold no valid temperature, or no valid salinity,
+/// while its upcast does, is kept whole instead (see [`loses_a_variable`]).
+pub fn decide(recs: &mut [RecInfo], cfg: &UpcastConfig) -> (Vec<Outcome>, Option<CastCase>) {
+    let mut outcomes = vec![Outcome::Sorted; recs.len()];
+    let mut shapes = Vec::with_capacity(recs.len());
+    let mut trimmed = false;
+    for (j, r) in recs.iter_mut().enumerate() {
+        let shape = match r.m.as_mut() {
+            Some(m) => {
+                set_shape(m, cfg);
+                m.shape
+            }
+            None => Shape::Other,
+        };
+        if let Shape::FullCast { .. } = shape {
+            trimmed = true;
+            outcomes[j] = Outcome::Trimmed;
+            shapes.push(Shape::Down);
+        } else {
+            shapes.push(shape);
+        }
+    }
+    let n_down = shapes.iter().filter(|s| **s == Shape::Down).count();
+    let n_up = shapes.iter().filter(|s| **s == Shape::Up).count();
+    let case = if n_down > 0 && n_up > 0 {
+        for (j, s) in shapes.iter().enumerate() {
+            if *s == Shape::Up {
+                outcomes[j] = Outcome::Dropped;
+            } else if *s == Shape::Down && outcomes[j] == Outcome::Sorted {
+                outcomes[j] = Outcome::KeptDown;
+            }
+        }
+        Some(CastCase::SplitRecords)
+    } else if trimmed {
+        Some(CastCase::OneRecord)
+    } else if n_up > 0 {
+        for (j, s) in shapes.iter().enumerate() {
+            if *s == Shape::Up {
+                outcomes[j] = Outcome::KeptUpOnly;
+            }
+        }
+        Some(CastCase::UpOnly)
+    } else {
+        None
+    };
+    if matches!(case, Some(CastCase::OneRecord | CastCase::SplitRecords)) && loses_a_variable(recs, &outcomes) {
+        for o in outcomes.iter_mut() {
+            if matches!(o, Outcome::Trimmed | Outcome::Dropped | Outcome::KeptDown) {
+                *o = Outcome::KeptWhole;
+            }
+        }
+        return (outcomes, Some(CastCase::KeptWhole));
+    }
+    (outcomes, case)
+}
+
+/// Whether dropping the upcast would leave the group without a variable that
+/// it has: temperature or salinity with valid values in the levels to drop and
+/// none in the levels kept. `dropna` would then drop the whole profile, so the
+/// cast is better kept whole (both passes sorted together, as before 0.38).
+fn loses_a_variable(recs: &[RecInfo], outcomes: &[Outcome]) -> bool {
+    (0..2).any(|v| {
+        let (mut kept, mut dropped) = (0usize, 0usize);
+        for (r, o) in recs.iter().zip(outcomes) {
+            let (down, up) = r.valid.pairs()[v];
+            match o {
+                Outcome::Trimmed => {
+                    kept += down;
+                    dropped += up;
+                }
+                Outcome::Dropped => dropped += down + up,
+                _ => kept += down + up,
+            }
+        }
+        kept == 0 && dropped > 0
+    })
+}
+
+/// Add one decided group to `found`: a [`MeasureRow`] per record when any record
+/// has levels after its deepest (a group where none has can never be handled, at
+/// any setting), and a [`CastRow`] when the group was handled.
+pub fn report_group(meta: &GroupMeta, recs: &[RecInfo], outcomes: &[Outcome], case: Option<CastCase>, found: &mut Found) {
+    if recs.iter().any(|r| r.m.is_some_and(|m| m.n_after > 0)) {
+        for (r, o) in recs.iter().zip(outcomes) {
+            let Some(m) = r.m else { continue };
+            found.measures.push(MeasureRow {
+                filename: meta.filename.clone(),
+                platform_code: meta.platform_code.clone(),
+                profile_no: r.profile_no,
+                ts_ms: meta.ts_ms,
+                lon: meta.lon,
+                lat: meta.lat,
+                n_obs: r.n_obs,
+                n_rows_after: r.n_rows_after,
+                m,
+                valid: r.valid,
+                outcome: *o,
+            });
+        }
+    }
+    let Some(case) = case else { return };
+    let (mut n_kept, mut n_dropped, mut pmin, mut pmax) = (0u64, 0u64, f32::INFINITY, f32::NEG_INFINITY);
+    let mut dropped_profile_nos = Vec::new();
+    for (r, o) in recs.iter().zip(outcomes) {
+        match o {
+            Outcome::Dropped => {
+                n_dropped += r.n_obs as u64;
+                dropped_profile_nos.push(r.profile_no);
+            }
+            Outcome::Trimmed => {
+                n_dropped += r.n_rows_after as u64;
+                n_kept += (r.n_obs - r.n_rows_after) as u64;
+                if let Some(m) = r.m {
+                    pmin = pmin.min(m.min_before.map_or(m.max, |b| b.min(m.max)));
+                    pmax = pmax.max(m.max);
+                }
+            }
+            _ => {
+                n_kept += r.n_obs as u64;
+                if let Some(m) = r.m {
+                    pmin = pmin.min(m.min);
+                    pmax = pmax.max(m.max);
+                }
+            }
+        }
+    }
+    // The upcast record: the trimmed record(s) of a full cast, or the up
+    // records; the one that rises most.
+    let upcast = recs
+        .iter()
+        .zip(outcomes)
+        .filter(|(_, o)| matches!(o, Outcome::Trimmed | Outcome::Dropped | Outcome::KeptUpOnly | Outcome::KeptWhole))
+        .filter_map(|(r, _)| r.m)
+        .max_by(|a, b| a.rise.partial_cmp(&b.rise).unwrap_or(std::cmp::Ordering::Equal));
+    let mut profile_nos: Vec<u32> = recs.iter().map(|r| r.profile_no).collect();
+    profile_nos.sort_unstable();
+    dropped_profile_nos.sort_unstable();
+    found.casts.push(CastRow {
+        filename: meta.filename.clone(),
+        platform_code: meta.platform_code.clone(),
+        profile_nos,
+        dropped_profile_nos,
+        ts_ms: meta.ts_ms,
+        lon: meta.lon,
+        lat: meta.lat,
+        case,
+        n_kept,
+        n_dropped,
+        pres_min: pmin,
+        pres_max: pmax,
+        pres_deepest: recs.iter().filter_map(|r| r.m.map(|m| m.max)).fold(f32::NEG_INFINITY, f32::max),
+        rise_dbar: upcast.map_or(f64::NAN, |m| m.rise),
+        rise_share: upcast.map_or(f64::NAN, |m| m.rise_share()),
+    });
+}
+
+/// The columns `markpres` adds to every row and `droppres` removes.
+pub const COL_SRC_PROFILE_NO: &str = "src_profile_no";
+pub const COL_SRC_OBSERVATION_NO: &str = "src_observation_no";
+pub const COL_OUTCOME: &str = "upcast_outcome";
+pub const COL_IS_UPCAST: &str = "is_upcast";
+pub const MARK_COLUMNS: [&str; 4] = [COL_SRC_PROFILE_NO, COL_SRC_OBSERVATION_NO, COL_OUTCOME, COL_IS_UPCAST];
+
+/// Per-row marks for one frame, in its row order.
+#[derive(Debug, Default)]
+pub struct Marks {
+    /// The level is to be dropped: after the deepest level of a trimmed record,
+    /// or any level of a dropped record.
+    pub is_upcast: Vec<bool>,
+    /// The outcome of the row's record.
+    pub outcome: Vec<Outcome>,
+}
+
+/// Detect full casts in `df` (rows in stored order; whole files, so every record
+/// of a group is present) and mark them. `df` needs `platform_code`,
+/// `profile_no`, `profile_timestamp`, `longitude`, `latitude` and `pres`, and
+/// optionally `filename`. Returns the per-row marks, one [`CastRow`] per handled
+/// cast and one [`MeasureRow`] per record looked at. With [`UpcastMode::Keep`],
+/// nothing is marked and nothing found.
+pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dyn Error>> {
+    let h = df.height();
+    let mut marks = Marks { is_upcast: vec![false; h], outcome: vec![Outcome::Sorted; h] };
+    if cfg.mode == UpcastMode::Keep || h == 0 {
+        return Ok((marks, Found::default()));
+    }
+    let fname_s = match df.column("filename") {
+        Ok(c) => c.cast(&DataType::String)?,
+        Err(_) => Series::new("filename".into(), vec![""; h]),
+    };
+    let fname = fname_s.str()?;
+    let pc_s = df.column("platform_code")?.cast(&DataType::String)?;
+    let pc = pc_s.str()?;
+    let pn_s = df.column("profile_no")?.cast(&DataType::UInt32)?;
+    let pn = pn_s.u32()?;
+    let ts_s = df.column("profile_timestamp")?.cast(&DataType::Int64)?;
+    let ts = ts_s.i64()?;
+    let lon_s = df.column("longitude")?.cast(&DataType::Float64)?;
+    let lon = lon_s.f64()?;
+    let lat_s = df.column("latitude")?.cast(&DataType::Float64)?;
+    let lat = lat_s.f64()?;
+    let pres_s = df.column("pres")?.cast(&DataType::Float32)?;
+    let pres = pres_s.f32()?;
+    // Temperature and salinity, only to know where they have valid values; a
+    // file without one counts as having none.
+    let var = |name: &str| -> Result<Series, Box<dyn Error>> {
+        Ok(match df.column(name) {
+            Ok(c) => c.cast(&DataType::Float64)?,
+            Err(_) => Series::full_null(name.into(), h, &DataType::Float64),
+        })
+    };
+    let (temp_s, psal_s) = (var("temp")?, var("psal")?);
+    let (temp, psal) = (temp_s.f64()?, psal_s.f64()?);
+    let ok = |c: &Float64Chunked, r: usize| c.get(r).is_some_and(|v| !v.is_nan());
+
+    // Group key -> records (in first-seen order); record key -> index.
+    type GroupKey = (String, String, Option<i64>, u64, u64);
+    let mut groups: Vec<(GroupKey, Vec<Record>)> = Vec::new();
+    let mut group_index: HashMap<GroupKey, usize> = HashMap::new();
+    let mut record_index: HashMap<(String, String, u32), (usize, usize)> = HashMap::new();
+    let mut last: Option<(usize, usize)> = None;
+    for i in 0..h {
+        let (f, p, n) = (fname.get(i).unwrap_or(""), pc.get(i).unwrap_or(""), pn.get(i).unwrap_or(0));
+        // Rows of a record are normally contiguous: reuse the last one.
+        let at = match last {
+            Some((g, r)) if groups[g].1[r].profile_no == n && groups[g].0 .1 == p && groups[g].0 .0 == f => (g, r),
+            _ => *record_index.entry((f.to_string(), p.to_string(), n)).or_insert_with(|| {
+                let key: GroupKey = (
+                    f.to_string(),
+                    p.to_string(),
+                    ts.get(i),
+                    lon.get(i).unwrap_or(f64::NAN).to_bits(),
+                    lat.get(i).unwrap_or(f64::NAN).to_bits(),
+                );
+                let g = *group_index.entry(key.clone()).or_insert_with(|| {
+                    groups.push((key, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[g].1.push(Record { profile_no: n, rows: Vec::new() });
+                (g, groups[g].1.len() - 1)
+            }),
+        };
+        last = Some(at);
+        groups[at.0].1[at.1].rows.push(i);
+    }
+
+    let mut found = Found::default();
+    for ((f, p, t, lo, la), records) in &groups {
+        // Measure each record; `cut` is the row of its deepest level.
+        let mut recs = Vec::with_capacity(records.len());
+        let mut cuts = Vec::with_capacity(records.len());
+        for rec in records {
+            let finite: Vec<(usize, f32)> = rec
+                .rows
+                .iter()
+                .filter_map(|&r| pres.get(r).filter(|v| v.is_finite()).map(|v| (r, v)))
+                .collect();
+            let vals: Vec<f32> = finite.iter().map(|&(_, v)| v).collect();
+            let m = measure(&vals, cfg);
+            let cut = m.map(|m| finite[m.k].0);
+            // Every stored row after the deepest level (missing pressures there too).
+            let n_rows_after = cut.map_or(0, |c| rec.rows.iter().filter(|&&r| r > c).count());
+            let mut valid = Valid::default();
+            if let Some(m) = m {
+                for (i, &(r, _)) in finite.iter().enumerate() {
+                    let (t, s) = (ok(temp, r) as usize, ok(psal, r) as usize);
+                    if i <= m.k {
+                        valid.temp_down += t;
+                        valid.psal_down += s;
+                    } else {
+                        valid.temp_up += t;
+                        valid.psal_up += s;
+                    }
+                }
+            }
+            recs.push(RecInfo { profile_no: rec.profile_no, n_obs: rec.rows.len(), n_rows_after, m, valid });
+            cuts.push(cut);
+        }
+        let (outcomes, case) = decide(&mut recs, cfg);
+        for ((rec, o), cut) in records.iter().zip(&outcomes).zip(&cuts) {
+            for &r in &rec.rows {
+                marks.outcome[r] = *o;
+            }
+            match (o, cut) {
+                (Outcome::Trimmed, Some(c)) => rec.rows.iter().filter(|&&r| r > *c).for_each(|&r| marks.is_upcast[r] = true),
+                (Outcome::Dropped, _) => rec.rows.iter().for_each(|&r| marks.is_upcast[r] = true),
+                _ => {}
+            }
+        }
+        let meta = GroupMeta {
+            filename: f.clone(),
+            platform_code: p.clone(),
+            ts_ms: *t,
+            lon: f64::from_bits(*lo),
+            lat: f64::from_bits(*la),
+        };
+        report_group(&meta, &recs, &outcomes, case, &mut found);
+    }
+    Ok((marks, found))
+}
+
+/// The columns [`recount`] needs from a measures TSV.
+const RECOUNT_COLUMNS: [&str; 21] = [
+    "filename", "platform_code", "profile_no", "profile_timestamp", "longitude", "latitude", "n_obs", "n_pres",
+    "pres_first", "pres_last", "pres_min", "pres_max", "deepest_index", "n_after", "pres_min_before",
+    "pres_min_after", "n_rows_after", "n_temp_down", "n_temp_up", "n_psal_down", "n_psal_up",
+];
+
+/// Decide the records of a measures TSV (`<prefix>.measures.tsv`, written by
+/// `markpres --upcast-report`) again at `cfg`, without marking again.
+///
+/// The measures do not depend on the settings, and the TSV holds every record
+/// of every group that could be handled at some setting, so the result is the
+/// same as `markpres` at `cfg` would report. Only the settings change: the TSV
+/// must come from `markpres` with `--upcast drop`.
+pub fn recount(measures_tsv: &Path, cfg: &UpcastConfig) -> Result<Found, Box<dyn Error>> {
+    let text = std::fs::read_to_string(measures_tsv)
+        .map_err(|e| format!("Cannot read {}: {}", measures_tsv.display(), e))?;
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
+    let mut idx = [0usize; RECOUNT_COLUMNS.len()];
+    for (slot, name) in idx.iter_mut().zip(RECOUNT_COLUMNS) {
+        *slot = header.iter().position(|h| *h == name).ok_or_else(|| {
+            format!(
+                "{} has no `{}` column: it was written by an older ctddump. Run markpres \
+                 --upcast-report with this version to write measures that can be recounted.",
+                measures_tsv.display(),
+                name
+            )
+        })?;
+    }
+    let bad = |line: usize, col: &str, v: &str| format!("{}:{}: bad {} `{}`", measures_tsv.display(), line, col, v);
+
+    type GroupKey = (String, String, String, u64, u64);
+    let mut groups: Vec<(GroupMeta, Vec<RecInfo>)> = Vec::new();
+    let mut index: HashMap<GroupKey, usize> = HashMap::new();
+    for (i, line) in lines.enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let ln = i + 2;
+        let fields: Vec<&str> = line.split('\t').collect();
+        let get = |c: usize| -> Result<&str, String> {
+            fields.get(idx[c]).copied().ok_or_else(|| format!("{}:{}: too few fields", measures_tsv.display(), ln))
+        };
+        fn num<T: std::str::FromStr>(v: &str) -> Option<T> {
+            v.parse().ok()
+        }
+        let opt_f32 = |c: usize| -> Result<Option<f32>, String> {
+            let v = get(c)?;
+            if v.is_empty() { Ok(None) } else { num(v).map(Some).ok_or_else(|| bad(ln, RECOUNT_COLUMNS[c], v)) }
+        };
+        let req = |c: usize| -> Result<&str, String> { get(c) };
+        macro_rules! parse {
+            ($c:expr, $t:ty) => {{
+                let v = req($c)?;
+                num::<$t>(v).ok_or_else(|| bad(ln, RECOUNT_COLUMNS[$c], v))?
+            }};
+        }
+        let ts_txt = req(3)?;
+        let lon: f64 = parse!(4, f64);
+        let lat: f64 = parse!(5, f64);
+        let key: GroupKey = (req(0)?.to_string(), req(1)?.to_string(), ts_txt.to_string(), lon.to_bits(), lat.to_bits());
+        let g = match index.get(&key) {
+            Some(&g) => g,
+            None => {
+                let ts_ms = if ts_txt.is_empty() {
+                    None
+                } else {
+                    Some(
+                        chrono::NaiveDateTime::parse_from_str(ts_txt, "%Y-%m-%d %H:%M:%S%.f")
+                            .map_err(|_| bad(ln, "profile_timestamp", ts_txt))?
+                            .and_utc()
+                            .timestamp_millis(),
+                    )
+                };
+                let meta = GroupMeta { filename: key.0.clone(), platform_code: key.1.clone(), ts_ms, lon, lat };
+                groups.push((meta, Vec::new()));
+                index.insert(key, groups.len() - 1);
+                groups.len() - 1
+            }
+        };
+        let m = measures_from(
+            parse!(7, usize),
+            parse!(12, usize),
+            parse!(8, f32),
+            parse!(9, f32),
+            parse!(10, f32),
+            parse!(11, f32),
+            opt_f32(14)?,
+            opt_f32(15)?,
+        );
+        groups[g].1.push(RecInfo {
+            profile_no: parse!(2, u32),
+            n_obs: parse!(6, usize),
+            n_rows_after: parse!(16, usize),
+            m: Some(m),
+            valid: Valid {
+                temp_down: parse!(17, usize),
+                temp_up: parse!(18, usize),
+                psal_down: parse!(19, usize),
+                psal_up: parse!(20, usize),
+            },
+        });
+    }
+    let mut found = Found::default();
+    for (meta, recs) in &mut groups {
+        let (outcomes, case) = decide(recs, cfg);
+        report_group(meta, recs, &outcomes, case, &mut found);
+    }
+    Ok(found)
+}
+
+// ── Reports ──────────────────────────────────────────────────────────────────
+
+/// Per-platform counts for the platforms TSV.
+#[derive(Default)]
+struct PlatAgg {
+    files: std::collections::BTreeSet<String>,
+    n_one_record: u64,
+    n_split_records: u64,
+    n_up_only: u64,
+    n_kept_whole: u64,
+    n_records_dropped: u64,
+    n_levels_dropped: u64,
+    first: Option<i64>,
+    last: Option<i64>,
+}
+
+fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
+    let mut s: OsString = prefix.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn fmt_ts(ts_ms: Option<i64>) -> String {
+    ts_ms.and_then(DateTime::from_timestamp_millis).map(|dt| dt.naive_utc().to_string()).unwrap_or_default()
+}
+
+fn fmt_date(ts_ms: Option<i64>) -> String {
+    ts_ms
+        .and_then(DateTime::from_timestamp_millis)
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+fn join_u32(v: &[u32]) -> String {
+    v.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+}
+
+fn create(path: &Path) -> Result<std::io::BufWriter<std::fs::File>, Box<dyn Error>> {
+    Ok(std::io::BufWriter::new(
+        std::fs::File::create(path).map_err(|e| format!("Cannot create {}: {}", path.display(), e))?,
+    ))
+}
+
+/// Format a share or dbar value: 4 decimals, empty for NaN.
+fn fmt_f(v: f64) -> String {
+    if v.is_finite() { format!("{v:.4}") } else { String::new() }
+}
+
+/// Write `<prefix>.summary.tsv`, `.profiles.tsv`, `.platforms.tsv` and, with
+/// `measures`, `.measures.tsv`. The rows may be in any order; casts are written
+/// sorted by platform, file, time and first record, measures by platform, file
+/// and record. With `cfg`, the summary starts with the settings (`markpres`,
+/// `upcast-recount`); without, it holds the counts only (`droppres`, which
+/// counts what the marks say and does not know the settings).
+pub fn write_reports(
+    prefix: &Path,
+    cfg: Option<&UpcastConfig>,
+    found: &mut Found,
+    measures: bool,
+) -> Result<(), Box<dyn Error>> {
+    let rows = &mut found.casts;
+    if let Some(parent) = prefix.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot create report directory {}: {}", parent.display(), e))?;
+        }
+    }
+    rows.sort_by(|a, b| {
+        (&a.platform_code, &a.filename, a.ts_ms, a.profile_nos.first())
+            .cmp(&(&b.platform_code, &b.filename, b.ts_ms, b.profile_nos.first()))
+    });
+
+    let mut f = create(&with_suffix(prefix, ".profiles.tsv"))?;
+    writeln!(
+        f,
+        "filename\tplatform_code\tprofile_no\tprofile_no_dropped\tprofile_timestamp\tlongitude\tlatitude\t\
+         case\tn_kept\tn_dropped\tpres_min_kept\tpres_max_kept\tpres_deepest\trise_dbar\trise_share"
+    )?;
+    for r in rows.iter() {
+        writeln!(
+            f,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.filename,
+            r.platform_code,
+            join_u32(&r.profile_nos),
+            join_u32(&r.dropped_profile_nos),
+            fmt_ts(r.ts_ms),
+            r.lon,
+            r.lat,
+            r.case.as_str(),
+            r.n_kept,
+            r.n_dropped,
+            r.pres_min,
+            r.pres_max,
+            r.pres_deepest,
+            fmt_f(r.rise_dbar),
+            fmt_f(r.rise_share),
+        )?;
+    }
+    f.flush()?;
+
+    if measures {
+        write_measures(prefix, &mut found.measures)?;
+    }
+    let rows = &found.casts;
+
+    let mut plats: BTreeMap<String, PlatAgg> = BTreeMap::new();
+    for r in rows.iter() {
+        let a = plats.entry(r.platform_code.clone()).or_default();
+        a.files.insert(r.filename.clone());
+        match r.case {
+            CastCase::OneRecord => a.n_one_record += 1,
+            CastCase::SplitRecords => a.n_split_records += 1,
+            CastCase::UpOnly => a.n_up_only += 1,
+            CastCase::KeptWhole => a.n_kept_whole += 1,
+        }
+        a.n_records_dropped += r.dropped_profile_nos.len() as u64;
+        a.n_levels_dropped += r.n_dropped;
+        if let Some(t) = r.ts_ms {
+            a.first = Some(a.first.map_or(t, |x| x.min(t)));
+            a.last = Some(a.last.map_or(t, |x| x.max(t)));
+        }
+    }
+    let mut f = create(&with_suffix(prefix, ".platforms.tsv"))?;
+    writeln!(
+        f,
+        "platform_code\tn_files\tn_one_record\tn_split_records\tn_up_only\tn_kept_whole\tn_records_dropped\tn_levels_dropped\tfirst_date\tlast_date"
+    )?;
+    for (code, a) in &plats {
+        writeln!(
+            f,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            code,
+            a.files.len(),
+            a.n_one_record,
+            a.n_split_records,
+            a.n_up_only,
+            a.n_kept_whole,
+            a.n_records_dropped,
+            a.n_levels_dropped,
+            fmt_date(a.first),
+            fmt_date(a.last),
+        )?;
+    }
+    f.flush()?;
+
+    let count = |c: CastCase| rows.iter().filter(|r| r.case == c).count();
+    let files: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.filename.as_str()).collect();
+    let mut f = create(&with_suffix(prefix, ".summary.tsv"))?;
+    if cfg.is_some() {
+        write!(f, "upcast\tmin_upcast_levels\tmin_upcast_rise\tmin_upcast_dbar\t")?;
+    }
+    writeln!(
+        f,
+        "n_one_record\tn_split_records\tn_up_only\tn_kept_whole\tn_records_dropped\tn_levels_dropped\tn_platforms\tn_files"
+    )?;
+    if let Some(cfg) = cfg {
+        write!(f, "{}\t{}\t{}\t{}\t", cfg.mode.as_str(), cfg.min_levels, cfg.min_rise, cfg.min_dbar)?;
+    }
+    writeln!(
+        f,
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        count(CastCase::OneRecord),
+        count(CastCase::SplitRecords),
+        count(CastCase::UpOnly),
+        count(CastCase::KeptWhole),
+        rows.iter().map(|r| r.dropped_profile_nos.len() as u64).sum::<u64>(),
+        rows.iter().map(|r| r.n_dropped).sum::<u64>(),
+        plats.len(),
+        files.len(),
+    )?;
+    f.flush()?;
+    Ok(())
+}
+
+/// Write `<prefix>.measures.tsv`, sorted by platform, file and record.
+fn write_measures(prefix: &Path, ms: &mut [MeasureRow]) -> Result<(), Box<dyn Error>> {
+    ms.sort_by(|a, b| (&a.platform_code, &a.filename, a.profile_no).cmp(&(&b.platform_code, &b.filename, b.profile_no)));
+    let mut f = create(&with_suffix(prefix, ".measures.tsv"))?;
+    writeln!(
+        f,
+        "filename\tplatform_code\tprofile_no\tprofile_timestamp\tlongitude\tlatitude\tn_obs\tn_pres\t\
+         pres_first\tpres_last\tpres_min\tpres_max\tdeepest_index\tn_after\tdescent_dbar\tdescent_share\t\
+         rise_dbar\trise_share\tclass\toutcome\tpres_min_before\tpres_min_after\tn_rows_after\t\
+         n_temp_down\tn_temp_up\tn_psal_down\tn_psal_up"
+    )?;
+    for r in ms.iter() {
+        let m = &r.m;
+        writeln!(
+            f,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.filename,
+            r.platform_code,
+            r.profile_no,
+            fmt_ts(r.ts_ms),
+            r.lon,
+            r.lat,
+            r.n_obs,
+            m.n,
+            m.first,
+            m.last,
+            m.min,
+            m.max,
+            m.k,
+            m.n_after,
+            fmt_f(m.descent),
+            fmt_f(m.descent_share()),
+            fmt_f(m.rise),
+            fmt_f(m.rise_share()),
+            m.class(),
+            r.outcome.as_str(),
+            m.min_before.map(|v| v.to_string()).unwrap_or_default(),
+            m.min_after.map(|v| v.to_string()).unwrap_or_default(),
+            r.n_rows_after,
+            r.valid.temp_down,
+            r.valid.temp_up,
+            r.valid.psal_down,
+            r.valid.psal_up,
+        )?;
+    }
+    f.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> UpcastConfig {
+        UpcastConfig::default()
+    }
+
+    fn ramp(a: f32, b: f32, n: usize) -> Vec<f32> {
+        (0..n).map(|i| a + (b - a) * i as f32 / (n - 1) as f32).collect()
+    }
+
+    #[test]
+    fn full_cast_keeps_down_to_deepest() {
+        let mut p = ramp(2.0, 277.0, 200);
+        p.extend(ramp(270.0, 10.0, 100));
+        assert_eq!(classify(&p, &cfg()), Shape::FullCast { k: 199 });
+    }
+
+    #[test]
+    fn heave_steps_stay_down() {
+        let mut p = ramp(1.0, 100.0, 100);
+        p[40] = p[38]; // small step back
+        p[70] = p[65];
+        assert_eq!(classify(&p, &cfg()), Shape::Down);
+    }
+
+    #[test]
+    fn stray_last_level_is_down() {
+        let mut p = ramp(1.4, 52.7, 50);
+        p.push(1.0);
+        assert_eq!(classify(&p, &cfg()), Shape::Down);
+    }
+
+    #[test]
+    fn bottom_up_is_up() {
+        assert_eq!(classify(&ramp(300.0, 5.0, 80), &cfg()), Shape::Up);
+    }
+
+    #[test]
+    fn short_upcast_below_min_levels() {
+        // 5 -> 200 -> 20 in 6 levels: tail of 3 levels.
+        let p = [5.0, 70.0, 200.0, 120.0, 60.0, 20.0];
+        assert_eq!(classify(&p, &cfg()), Shape::Other);
+        let lax = UpcastConfig { min_levels: 2, ..cfg() };
+        assert_eq!(classify(&p, &lax), Shape::FullCast { k: 2 });
+    }
+
+    #[test]
+    fn small_rise_is_not_upcast() {
+        let mut p = ramp(0.0, 100.0, 100);
+        p.extend(ramp(99.0, 80.0, 10)); // rises 20 % of the span
+        assert_eq!(classify(&p, &cfg()), Shape::Down);
+        let lax = UpcastConfig { min_rise: 0.1, ..cfg() };
+        assert_eq!(classify(&p, &lax), Shape::FullCast { k: 99 });
+    }
+
+    #[test]
+    fn dbar_floor_stops_shallow_heave() {
+        // 1 to 4 dbar and back to 1.5: rises 83 % of a 3 dbar span, under 5 dbar.
+        let mut p = ramp(1.0, 4.0, 20);
+        p.extend(ramp(3.8, 1.5, 10));
+        assert_eq!(classify(&p, &cfg()), Shape::Other);
+        let lax = UpcastConfig { min_dbar: 2.0, ..cfg() };
+        assert_eq!(classify(&p, &lax), Shape::FullCast { k: 19 });
+    }
+
+    #[test]
+    fn measures_of_a_full_cast() {
+        let mut p = ramp(2.0, 102.0, 51);
+        p.extend(ramp(92.0, 12.0, 9));
+        let m = measure(&p, &cfg()).unwrap();
+        assert_eq!((m.n, m.k, m.n_after), (60, 50, 9));
+        assert!((m.descent - 100.0).abs() < 1e-3 && (m.rise - 90.0).abs() < 1e-3);
+        assert!((m.rise_share() - 0.9).abs() < 1e-6);
+        assert_eq!(m.class(), "full");
+    }
+
+    #[test]
+    fn constant_and_single_are_other() {
+        assert_eq!(classify(&[5.0], &cfg()), Shape::Other);
+        assert_eq!(classify(&[5.0, 5.0, 5.0], &cfg()), Shape::Other);
+    }
+}

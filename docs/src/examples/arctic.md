@@ -52,32 +52,36 @@ ctddump batch convert cora --threads 10 --output output/convert/ar/cora source/I
 
 ### 3. Merge the Parquet files
 
-First list the profiles whose pressure does not increase in the source order,
-since the merge sorts by pressure and hides it (see
-[`checkpres`](../commands/checkpres.md)):
+First check the pressure order of the per-file Parquet and mark the upcasts
+of full down-and-up casts, since the merge sorts by pressure and hides both
+(see [`markpres`](../commands/markpres.md)). The marked copies go to
+`output/convert/marked/`; the upcasts are dropped during cleaning:
 
 ```shell
 # NRT AR
-ctddump checkpres --threads 10 output/convert/ar/ar report/convert/checkpres/nrt_ar_ar
+ctddump markpres --threads 10 --order-report report/convert/checkpres/nrt_ar_ar \
+  --upcast-report report/convert/upcast/nrt_ar_ar output/convert/ar/ar output/convert/marked/ar/ar
 
 # NRT GL
-ctddump checkpres --threads 10 output/convert/ar/gl report/convert/checkpres/nrt_ar_gl
+ctddump markpres --threads 10 --order-report report/convert/checkpres/nrt_ar_gl \
+  --upcast-report report/convert/upcast/nrt_ar_gl output/convert/ar/gl output/convert/marked/ar/gl
 
 # CORA AR
-ctddump checkpres --threads 10 output/convert/ar/cora report/convert/checkpres/cora_ar
+ctddump markpres --threads 10 --order-report report/convert/checkpres/cora_ar \
+  --upcast-report report/convert/upcast/cora_ar output/convert/ar/cora output/convert/marked/ar/cora
 ```
 
-Then merge:
+Then merge the marked copies:
 
 ```shell
 # NRT AR
-ctddump concat convert --threads 10 output/convert/ar/ar output/convert/nrt_ar_ar.parquet
+ctddump concat convert --threads 10 output/convert/marked/ar/ar output/convert/nrt_ar_ar.parquet
 
 # NRT GL
-ctddump concat convert --threads 10 output/convert/ar/gl output/convert/nrt_ar_gl.parquet
+ctddump concat convert --threads 10 output/convert/marked/ar/gl output/convert/nrt_ar_gl.parquet
 
 # CORA AR
-ctddump concat convert --threads 10 output/convert/ar/cora output/convert/cora_ar.parquet
+ctddump concat convert --threads 10 output/convert/marked/ar/cora output/convert/cora_ar.parquet
 ```
 
 The merge sorts each profile's observations by increasing pressure and drops
@@ -135,13 +139,13 @@ ctddump report yaml output/header/cora_ar.yaml report/header/cora_ar.yaml.tsv
 
 Clean the merged Parquet from the preparation phase by dropping low-quality
 profiles and restricting the data to the region. Each step reads the previous
-step's output, so the stages chain `dropqc → dropna → filter`.
+step's output, so the stages chain `dropqc → filter → droppres → dropna`.
 
 Create the output directories:
 
 ```shell
-mkdir -p output/clean/dropqc output/clean/dropna output/clean/filter \
-         report/clean/dropqc report/clean/dropna report/clean/filter
+mkdir -p output/clean/dropqc output/clean/filter output/clean/droppres output/clean/dropna \
+         report/clean/dropqc report/clean/filter report/clean/droppres report/clean/dropna
 ```
 
 ### 1. Drop profiles with bad profile-level QC
@@ -160,38 +164,55 @@ ctddump dropqc output/convert/nrt_ar_gl.parquet output/clean/dropqc/nrt_ar_gl.pa
 ctddump dropqc output/convert/cora_ar.parquet output/clean/dropqc/cora_ar.parquet
 ```
 
-### 2. Drop profiles with no usable data
-
-Drop profiles that are entirely NA in any of `temp`, `psal`, or `pres`.
-
-```shell
-# NRT AR
-ctddump dropna output/clean/dropqc/nrt_ar_ar.parquet output/clean/dropna/nrt_ar_ar.parquet
-
-# NRT GL
-ctddump dropna output/clean/dropqc/nrt_ar_gl.parquet output/clean/dropna/nrt_ar_gl.parquet
-
-# CORA AR
-ctddump dropna output/clean/dropqc/cora_ar.parquet output/clean/dropna/cora_ar.parquet
-```
-
-### 3. Filter to the Arctic region
+### 2. Filter to the Arctic region
 
 Keep only profiles inside the Arctic bounding box (longitude -180 to 180,
 latitude 60 to 90).
 
 ```shell
 # NRT AR
-ctddump filter --min-lon -180 --max-lon 180 --min-lat 60 --max-lat 90 output/clean/dropna/nrt_ar_ar.parquet output/clean/filter/nrt_ar_ar.parquet
+ctddump filter --min-lon -180 --max-lon 180 --min-lat 60 --max-lat 90 output/clean/dropqc/nrt_ar_ar.parquet output/clean/filter/nrt_ar_ar.parquet
 
 # NRT GL
-ctddump filter --min-lon -180 --max-lon 180 --min-lat 60 --max-lat 90 output/clean/dropna/nrt_ar_gl.parquet output/clean/filter/nrt_ar_gl.parquet
+ctddump filter --min-lon -180 --max-lon 180 --min-lat 60 --max-lat 90 output/clean/dropqc/nrt_ar_gl.parquet output/clean/filter/nrt_ar_gl.parquet
 
 # CORA AR
-ctddump filter --min-lon -180 --max-lon 180 --min-lat 60 --max-lat 90 output/clean/dropna/cora_ar.parquet output/clean/filter/cora_ar.parquet
+ctddump filter --min-lon -180 --max-lon 180 --min-lat 60 --max-lat 90 output/clean/dropqc/cora_ar.parquet output/clean/filter/cora_ar.parquet
 ```
 
-### 4. Summarise the cleaned data
+### 3. Drop the upcasts of full casts
+
+Drop the upcast levels that `markpres` marked before the merge, and count the
+casts in the data that is kept (see [`droppres`](../commands/droppres.md)).
+
+```shell
+# NRT AR
+ctddump droppres --report report/clean/droppres/nrt_ar_ar output/clean/filter/nrt_ar_ar.parquet output/clean/droppres/nrt_ar_ar.parquet
+
+# NRT GL
+ctddump droppres --report report/clean/droppres/nrt_ar_gl output/clean/filter/nrt_ar_gl.parquet output/clean/droppres/nrt_ar_gl.parquet
+
+# CORA AR
+ctddump droppres --report report/clean/droppres/cora_ar output/clean/filter/cora_ar.parquet output/clean/droppres/cora_ar.parquet
+```
+
+### 4. Drop profiles with no usable data
+
+Drop profiles that are entirely NA in any of `temp`, `psal`, or `pres`. This runs
+after `droppres`, so a profile is judged without its upcast.
+
+```shell
+# NRT AR
+ctddump dropna output/clean/droppres/nrt_ar_ar.parquet output/clean/dropna/nrt_ar_ar.parquet
+
+# NRT GL
+ctddump dropna output/clean/droppres/nrt_ar_gl.parquet output/clean/dropna/nrt_ar_gl.parquet
+
+# CORA AR
+ctddump dropna output/clean/droppres/cora_ar.parquet output/clean/dropna/cora_ar.parquet
+```
+
+### 5. Summarise the cleaned data
 
 Summarise each cleaning stage (as TSV), mirroring the data layout under
 `report/clean/`.
@@ -202,15 +223,20 @@ ctddump report parquet --level platform output/clean/dropqc/nrt_ar_ar.parquet re
 ctddump report parquet --level platform output/clean/dropqc/nrt_ar_gl.parquet report/clean/dropqc/nrt_ar_gl.parquet.tsv
 ctddump report parquet --level platform output/clean/dropqc/cora_ar.parquet   report/clean/dropqc/cora_ar.parquet.tsv
 
-# after dropna
-ctddump report parquet --level platform output/clean/dropna/nrt_ar_ar.parquet report/clean/dropna/nrt_ar_ar.parquet.tsv
-ctddump report parquet --level platform output/clean/dropna/nrt_ar_gl.parquet report/clean/dropna/nrt_ar_gl.parquet.tsv
-ctddump report parquet --level platform output/clean/dropna/cora_ar.parquet   report/clean/dropna/cora_ar.parquet.tsv
-
 # after filter
 ctddump report parquet --level platform output/clean/filter/nrt_ar_ar.parquet report/clean/filter/nrt_ar_ar.parquet.tsv
 ctddump report parquet --level platform output/clean/filter/nrt_ar_gl.parquet report/clean/filter/nrt_ar_gl.parquet.tsv
 ctddump report parquet --level platform output/clean/filter/cora_ar.parquet   report/clean/filter/cora_ar.parquet.tsv
+
+# after droppres
+ctddump report parquet --level platform output/clean/droppres/nrt_ar_ar.parquet report/clean/droppres/nrt_ar_ar.parquet.tsv
+ctddump report parquet --level platform output/clean/droppres/nrt_ar_gl.parquet report/clean/droppres/nrt_ar_gl.parquet.tsv
+ctddump report parquet --level platform output/clean/droppres/cora_ar.parquet report/clean/droppres/cora_ar.parquet.tsv
+
+# after dropna
+ctddump report parquet --level platform output/clean/dropna/nrt_ar_ar.parquet report/clean/dropna/nrt_ar_ar.parquet.tsv
+ctddump report parquet --level platform output/clean/dropna/nrt_ar_gl.parquet report/clean/dropna/nrt_ar_gl.parquet.tsv
+ctddump report parquet --level platform output/clean/dropna/cora_ar.parquet   report/clean/dropna/cora_ar.parquet.tsv
 ```
 
 ## Data de-duplication
@@ -231,13 +257,13 @@ mkdir -p output/dedup/markdup output/dedup/dedup report/dedup/markdup report/ded
 
 ```shell
 # NRT AR
-ctddump markdup output/clean/filter/nrt_ar_ar.parquet output/dedup/markdup/nrt_ar_ar.parquet output/dedup/markdup/nrt_ar_ar.dups.tsv
+ctddump markdup output/clean/dropna/nrt_ar_ar.parquet output/dedup/markdup/nrt_ar_ar.parquet output/dedup/markdup/nrt_ar_ar.dups.tsv
 
 # NRT GL
-ctddump markdup output/clean/filter/nrt_ar_gl.parquet output/dedup/markdup/nrt_ar_gl.parquet output/dedup/markdup/nrt_ar_gl.dups.tsv
+ctddump markdup output/clean/dropna/nrt_ar_gl.parquet output/dedup/markdup/nrt_ar_gl.parquet output/dedup/markdup/nrt_ar_gl.dups.tsv
 
 # CORA AR
-ctddump markdup output/clean/filter/cora_ar.parquet output/dedup/markdup/cora_ar.parquet output/dedup/markdup/cora_ar.dups.tsv
+ctddump markdup output/clean/dropna/cora_ar.parquet output/dedup/markdup/cora_ar.parquet output/dedup/markdup/cora_ar.dups.tsv
 ```
 
 ### 2. Summarise the marked data (duplicate counts)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# dedup_data.sh — de-duplicate the cleaned Parquet outputs of clean_data.sh with
+# dedup_data.sh: de-duplicate the cleaned Parquet outputs of clean_data.sh with
 # ctddump, for the Arctic, Baltic, and Mediterranean seas. Four steps run in
 # order, each reading the previous step's output:
 #
@@ -10,9 +10,9 @@
 #   report    Summarise the de-duplicated Parquet as TSV.
 #
 # Duplicates are decided by profile_timestamp (date only), longitude, and
-# latitude (rounded to 3 decimals) — ctddump's defaults. The stages chain
+# latitude (rounded to 3 decimals), ctddump's defaults. The stages chain
 # through sub-directories of $OUT/dedup:
-#   $OUT/clean/filter -> dedup/markdup -> dedup/dedup
+#   $OUT/clean/dropna -> dedup/markdup -> dedup/dedup
 # and reports land in $REPORT/dedup/{markdup,dedup}/.
 #
 # Usage:
@@ -48,7 +48,7 @@
 #
 # By default the selected files (a <stem> within a region) are processed in
 # parallel, one worker per file. Requires ctddump on PATH, and clean_data.sh's
-# cleaned Parquet in <out>/clean/filter.
+# cleaned Parquet in <out>/clean/dropna.
 
 set -euo pipefail
 
@@ -128,7 +128,7 @@ if [[ -n "$TIME_LOG" ]]; then
 fi
 
 # Stage directories (each step reads the previous one).
-SRC_DIR="$OUT/clean/filter"          # clean_data.sh cleaned Parquet (input)
+SRC_DIR="$OUT/clean/dropna"          # clean_data.sh cleaned Parquet (input)
 MARK_DIR="$OUT/dedup/markdup"        # marked Parquet + dups TSV
 DEDUP_DIR="$OUT/dedup/dedup"         # final de-duplicated data
 REPORT_MARK_DIR="$REPORT/dedup/markdup"

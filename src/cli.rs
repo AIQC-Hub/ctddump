@@ -33,26 +33,84 @@ pub enum Commands {
         #[command(subcommand)]
         format: HeaderFormat,
     },
-    /// Find profiles whose pressure does not increase in observation order
-    #[command(name = "checkpres")]
-    Checkpres {
+    /// Check the pressure order of per-file Parquet and mark the upcasts of full
+    /// down-and-up casts (run before `concat convert`; `droppres` drops them)
+    #[command(name = "markpres")]
+    Markpres {
         /// Filename glob used when the source is a directory (default: *.parquet)
         #[arg(long, value_name = "GLOB", default_value = "*.parquet")]
         pattern: String,
-        /// Ignore decreases no larger than this, in dbar
+        /// Order report: ignore decreases no larger than this, in dbar
         #[arg(long, value_name = "DBAR", default_value_t = 0.0)]
         min_drop: f64,
-        /// Use only pressures whose pres_qc is one of these flags (comma-separated,
-        /// e.g. 1,2; default: every pressure)
+        /// Order report: use only pressures whose pres_qc is one of these flags
+        /// (comma-separated, e.g. 1,2; default: every pressure)
         #[arg(long, value_name = "FLAGS", value_delimiter = ',')]
         pres_qc: Vec<String>,
-        /// Number of files checked in parallel (defaults to all CPU cores)
+        /// Number of files processed in parallel (defaults to all CPU cores)
         #[arg(short, long)]
         threads: Option<usize>,
+        /// Full down-and-up casts: `drop` marks the upcast to be dropped by
+        /// droppres; `keep` marks nothing (both passes are kept and sorted
+        /// together, as in ctddump 0.37.2 and earlier)
+        #[arg(long, value_enum, value_name = "MODE", default_value_t = crate::upcast::UpcastMode::Drop)]
+        upcast: crate::upcast::UpcastMode,
+        /// Fewest levels a pass needs to count as a downcast or an upcast
+        #[arg(long, value_name = "N", default_value_t = crate::upcast::DEFAULT_MIN_LEVELS)]
+        min_upcast_levels: usize,
+        /// Smallest rise of an upcast (and descent of a downcast), as a fraction of
+        /// the record's pressure span
+        #[arg(long, value_name = "FRACTION", default_value_t = crate::upcast::DEFAULT_MIN_RISE)]
+        min_upcast_rise: f64,
+        /// Smallest rise of an upcast (and descent of a downcast), in dbar
+        #[arg(long, value_name = "DBAR", default_value_t = crate::upcast::DEFAULT_MIN_DBAR)]
+        min_upcast_dbar: f64,
+        /// Write the pressure-order report to <PREFIX>.profiles.tsv, .platforms.tsv
+        /// and .summary.tsv
+        #[arg(long, value_name = "PREFIX")]
+        order_report: Option<PathBuf>,
+        /// Write the casts found and the records looked at to <PREFIX>.summary.tsv,
+        /// .profiles.tsv, .platforms.tsv and .measures.tsv
+        #[arg(long, value_name = "PREFIX")]
+        upcast_report: Option<PathBuf>,
         /// Source: a directory of Parquet files (as for `concat convert`) or one file
         src: PathBuf,
-        /// Output prefix: writes <prefix>.profiles.tsv, .platforms.tsv and .summary.tsv
-        out_prefix: PathBuf,
+        /// Where to write the marked copy: a directory (same relative paths), or a
+        /// file for a single source file. Omit to write the reports only
+        dest: Option<PathBuf>,
+    },
+    /// Drop the upcast levels that markpres marked, renumber observation_no and
+    /// remove the mark columns
+    #[command(name = "droppres")]
+    Droppres {
+        /// Write the casts counted in this file to <PREFIX>.summary.tsv,
+        /// .profiles.tsv and .platforms.tsv
+        #[arg(long, value_name = "PREFIX")]
+        report: Option<PathBuf>,
+        /// Source Parquet file (merged from marked per-file Parquet)
+        src: PathBuf,
+        /// Output Parquet file
+        dest: PathBuf,
+    },
+    /// Decide the upcasts again at other settings from markpres's measures TSV,
+    /// without marking again: writes the same four upcast reports that
+    /// `markpres --upcast-report` would write at those settings, in seconds
+    #[command(name = "upcast-recount")]
+    UpcastRecount {
+        /// The <PREFIX>.measures.tsv written by `markpres --upcast-report`
+        measures: PathBuf,
+        /// Write <PREFIX>.summary.tsv, .profiles.tsv, .platforms.tsv and .measures.tsv
+        prefix: PathBuf,
+        /// Fewest levels a pass needs to count as a downcast or an upcast
+        #[arg(long, value_name = "N", default_value_t = crate::upcast::DEFAULT_MIN_LEVELS)]
+        min_upcast_levels: usize,
+        /// Smallest rise of an upcast (and descent of a downcast), as a fraction of
+        /// the record's pressure span
+        #[arg(long, value_name = "FRACTION", default_value_t = crate::upcast::DEFAULT_MIN_RISE)]
+        min_upcast_rise: f64,
+        /// Smallest rise of an upcast (and descent of a downcast), in dbar
+        #[arg(long, value_name = "DBAR", default_value_t = crate::upcast::DEFAULT_MIN_DBAR)]
+        min_upcast_dbar: f64,
     },
     /// Concatenate files from a directory tree into a single file
     #[command(name = "concat")]
@@ -290,6 +348,57 @@ pub enum ReportSubcommand {
         /// Note shown under the page title; repeat for several notes
         #[arg(long, value_name = "TEXT")]
         note: Vec<String>,
+        /// Output file (default: stdout)
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+    /// Assemble one Markdown or HTML page on the full down-and-up casts of several
+    /// products: the casts droppres dropped from the cleaned data, plus the
+    /// settings sweep and a list of casts to check from markpres, when present
+    #[command(name = "upcast")]
+    Upcast {
+        /// Products in page order, as STEM or STEM=LABEL (e.g. nrt_mo_gl="Mediterranean GL")
+        #[arg(required = true, value_name = "STEM[=LABEL]")]
+        stems: Vec<String>,
+        /// Root of the report/ TSV tree (reads <DIR>/clean/droppres/ and
+        /// <DIR>/convert/upcast/)
+        #[arg(long, default_value = "report")]
+        report_dir: PathBuf,
+        /// Page format
+        #[arg(long, value_enum, default_value_t = SummaryFormat::Md)]
+        format: SummaryFormat,
+        /// Page title (default: `Full casts`)
+        #[arg(long)]
+        title: Option<String>,
+        /// Casts to check: a TSV with `filename` and `profile_no`, optionally `stem`
+        /// and `expected` (default: <report-dir>/convert/upcast/check.tsv, if present)
+        #[arg(long, value_name = "TSV")]
+        check: Option<PathBuf>,
+        /// Output file (default: stdout)
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+    /// Plot the records whose upcast outcome changes between the default and
+    /// another setting of the settings sweep, as a Markdown (inline SVG) or HTML
+    /// page
+    #[command(name = "upcast-plots")]
+    UpcastPlots {
+        /// Products in page order, as STEM=PARQUET_DIR or STEM=PARQUET_DIR=LABEL,
+        /// where PARQUET_DIR holds the product's per-file Parquet
+        #[arg(required = true, value_name = "STEM=DIR[=LABEL]")]
+        products: Vec<String>,
+        /// Root of the report/ TSV tree (reads <DIR>/convert/upcast/sweep/)
+        #[arg(long, default_value = "report")]
+        report_dir: PathBuf,
+        /// Page format
+        #[arg(long, value_enum, default_value_t = SummaryFormat::Md)]
+        format: SummaryFormat,
+        /// Page title (default: `Full casts: records that change`)
+        #[arg(long)]
+        title: Option<String>,
+        /// Records plotted for each setting compared with the default
+        #[arg(long, value_name = "N", default_value_t = 10)]
+        per_comparison: usize,
         /// Output file (default: stdout)
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,

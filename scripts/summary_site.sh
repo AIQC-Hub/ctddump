@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# summary_site.sh — build a static local web site from the Markdown summary pages
+# summary_site.sh: build a static local web site from the Markdown summary pages
 # produced by summary_data.sh, using mdBook. The pages are assembled into a book
 # (grouped into one part per region), rendered to self-contained HTML, and written
 # to a site directory you can open in a browser or serve as-is.
@@ -38,7 +38,7 @@
 #
 # The built-in book.toml is written for you and covers the common case. With
 # --config, your file is used verbatim, so it must keep mdBook's default `src =
-# "src"` — the script assembles the chapters into a `src/` directory beside it.
+# "src"`; the script assembles the chapters into a `src/` directory beside it.
 #
 # Requires mdbook on PATH (cargo install mdbook) and summary_data.sh's Markdown
 # pages in <src>. Run summary_data.sh first; it must have been run with `-f md`
@@ -327,6 +327,18 @@ main() {
     done
   done
   REGION=""
+
+  # The cross-product pages on full casts, when summary_data.sh wrote them.
+  if [[ -f "$SRC/upcast.md" ]]; then
+    printf '\n# All products\n\n- [Full casts](./upcast.md)\n' >> "$summary"
+    cp "$SRC/upcast.md" "$work/src/upcast.md"
+    log "add upcast -> Full casts"
+    if [[ -f "$SRC/upcast-plots.md" ]]; then
+      printf -- '- [Full casts: records that change](./upcast-plots.md)\n' >> "$summary"
+      cp "$SRC/upcast-plots.md" "$work/src/upcast-plots.md"
+      log "add upcast-plots -> Full casts: records that change"
+    fi
+  fi
 
   if [[ "$n" == 0 ]]; then
     echo "Error: no summary pages found in '$SRC'. Run summary_data.sh first (-f md)." >&2

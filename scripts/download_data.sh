@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# download_data.sh — download CTD source NetCDF from the Copernicus Marine
+# download_data.sh: download CTD source NetCDF from the Copernicus Marine
 # Service into a local tree, for the Arctic, Baltic, and Mediterranean seas.
 # Convert the downloaded files to Parquet with convert_data.sh.
 #
