@@ -23,6 +23,10 @@
 //! dropped from the cleaned data), with the settings from the summary that
 //! `markpres --upcast-report` writes.
 //!
+//! The Direction marks section reads the `direction.tsv` that
+//! `markpres --upcast-report` writes: every source record counted by its
+//! `DIRECTION` mark against the order of its stored pressures.
+//!
 //! The page title and any notes are supplied by the caller (the pipeline scripts
 //! pass a human-readable title and region- or product-specific notes); the section
 //! prose is generic and applies to every region and dataset.
@@ -84,6 +88,7 @@ struct StemPaths {
     checkpres: PathBuf,   // report/convert/checkpres/<stem>.summary.tsv
     checkpres_platforms: PathBuf, // report/convert/checkpres/<stem>.platforms.tsv
     upcast_settings: PathBuf, // report/convert/upcast/<stem>.summary.tsv (markpres)
+    direction: PathBuf,   // report/convert/upcast/<stem>.direction.tsv (markpres)
     upcast: PathBuf,      // report/clean/droppres/<stem>.summary.tsv
     upcast_platforms: PathBuf, // report/clean/droppres/<stem>.platforms.tsv
     upcast_profiles: PathBuf, // report/clean/droppres/<stem>.profiles.tsv
@@ -106,6 +111,7 @@ impl StemPaths {
             checkpres: report_dir.join("convert/checkpres").join(format!("{stem}.summary.tsv")),
             checkpres_platforms: report_dir.join("convert/checkpres").join(format!("{stem}.platforms.tsv")),
             upcast_settings: report_dir.join("convert/upcast").join(format!("{stem}.summary.tsv")),
+            direction: report_dir.join("convert/upcast").join(format!("{stem}.direction.tsv")),
             upcast: report_dir.join("clean/droppres").join(format!("{stem}.summary.tsv")),
             upcast_platforms: report_dir.join("clean/droppres").join(format!("{stem}.platforms.tsv")),
             upcast_profiles: report_dir.join("clean/droppres").join(format!("{stem}.profiles.tsv")),
@@ -444,6 +450,11 @@ fn build_sections(p: &StemPaths, stem: &str) -> Result<Vec<Section>, Box<dyn Err
         sections.push(s);
     }
 
+    // 2c. The records' direction marks against their stored pressures.
+    if let Some(s) = direction_section(p)? {
+        sections.push(s);
+    }
+
     // The pre-filter extent the "Filter by region" bounding box is compared against:
     // the converted data, matching what "original" means everywhere else on the page.
     let orig_bbox = if p.convert.exists() {
@@ -730,6 +741,196 @@ fn pres_order_section(p: &StemPaths) -> Result<Option<Section>, Box<dyn Error>> 
     }
 
     Ok(Some(Section { level: 1, title: "Pressure order".into(), desc: DESC_PRES_ORDER.into(), files: file_list, tables }))
+}
+
+// ── Direction marks ───────────────────────────────────────────────────────────
+
+const DESC_DIRECTION: &str = "The direction mark each source record carries in the file \
+    (`DIRECTION`: A ascending, D descending, U unknown), set against the order of its stored \
+    pressures: a record is stored going down when its last pressure is deeper than its first, going \
+    up when it is shallower, and flat when they are equal. A mark disagrees when an A record is \
+    stored going down or a D record going up. ctddump reports the marks but never uses them: which \
+    pass of a full cast is kept is decided from the pressures. The counts are over whole source \
+    files, before the QC and region filters; a record is one profile of one file, before the merge.";
+
+const DESC_DIRECTION_STORED: &str = "Each mark against the stored order. \"Disagree\" is the A \
+    records stored going down and the D records stored going up, as a share of the records with \
+    that mark.";
+
+const DESC_DIRECTION_PLATFORMS: &str = "The platforms with the most records whose mark disagrees \
+    with the stored order, at most 10; every platform is in the direction report.";
+
+/// The Direction marks section lists at most this many platforms.
+const DIRECTION_TOP: usize = 10;
+
+/// The marks, in table order; `""` is no mark.
+pub(super) const MARKS: [(&str, &str); 4] = [("A", "A (ascending)"), ("D", "D (descending)"), ("U", "U (unknown)"), ("", "None")];
+
+/// `n` as a share of `base`, like [`fmt_pct`], but `<0.1%` for a nonzero count
+/// that would round to `0.0%`, so a handful of records does not read as none.
+pub(super) fn fmt_share(n: u64, base: u64) -> String {
+    let v = pct(n, base);
+    if n > 0 && v < 0.05 { "<0.1%".to_string() } else { fmt_pct(v) }
+}
+
+/// Records of one mark (or of one platform and mark) by stored order.
+#[derive(Default, Clone, Copy)]
+pub(super) struct Stored {
+    pub(super) down: u64,
+    pub(super) up: u64,
+    pub(super) flat: u64,
+    pub(super) no_pres: u64,
+}
+
+impl Stored {
+    pub(super) fn total(&self) -> u64 {
+        self.down + self.up + self.flat + self.no_pres
+    }
+}
+
+/// The records a mark disagrees with: A stored going down, D stored going up.
+pub(super) fn disagree(mark: &str, s: &Stored) -> Option<u64> {
+    match mark {
+        "A" => Some(s.down),
+        "D" => Some(s.up),
+        _ => None,
+    }
+}
+
+/// A `direction.tsv` read back: by mark, and by platform and mark.
+#[derive(Default)]
+pub(super) struct Directions {
+    pub(super) by_mark: BTreeMap<String, Stored>,
+    pub(super) by_platform: BTreeMap<String, BTreeMap<String, Stored>>,
+}
+
+impl Directions {
+    pub(super) fn read(path: &Path) -> Result<Directions, Box<dyn Error>> {
+        let t = Tsv::read(path)?;
+        let cell = |r: &[String], name: &str| t.col(name).and_then(|i| r.get(i)).cloned().unwrap_or_default();
+        let mut d = Directions::default();
+        for r in &t.rows {
+            let n = t.col("n_records").map(|i| parse_u64(r.get(i))).unwrap_or(0);
+            let mark = cell(r, "direction");
+            let add = |s: &mut Stored| match cell(r, "stored").as_str() {
+                "down" => s.down += n,
+                "up" => s.up += n,
+                "flat" => s.flat += n,
+                _ => s.no_pres += n,
+            };
+            add(d.by_mark.entry(mark.clone()).or_default());
+            add(d.by_platform.entry(cell(r, "platform_code")).or_default().entry(mark).or_default());
+        }
+        Ok(d)
+    }
+
+    pub(super) fn records(&self) -> u64 {
+        self.by_mark.values().map(Stored::total).sum()
+    }
+
+    pub(super) fn of(&self, mark: &str) -> Stored {
+        self.by_mark.get(mark).copied().unwrap_or_default()
+    }
+
+    /// Whether any record carries a mark.
+    pub(super) fn any_mark(&self) -> bool {
+        self.by_mark.iter().any(|(m, s)| !m.is_empty() && s.total() > 0)
+    }
+}
+
+fn direction_section(p: &StemPaths) -> Result<Option<Section>, Box<dyn Error>> {
+    if !p.direction.exists() {
+        return Ok(None);
+    }
+    let d = Directions::read(&p.direction)?;
+    let total = d.records();
+    let mut tables = vec![Table {
+        title: None,
+        desc: String::new(),
+        headers: ["Mark", "Records", "Share"].iter().map(|s| s.to_string()).collect(),
+        rows: MARKS
+            .iter()
+            .map(|(m, label)| {
+                let n = d.of(m).total();
+                vec![label.to_string(), fmt_int(n), fmt_share(n, total)]
+            })
+            .chain(std::iter::once(vec!["All records".into(), fmt_int(total), String::new()]))
+            .collect(),
+    }];
+    if d.any_mark() {
+        let rows = MARKS
+            .iter()
+            .filter(|(m, _)| d.of(m).total() > 0)
+            .map(|(m, label)| {
+                let s = d.of(m);
+                let (dis, share) = match disagree(m, &s) {
+                    Some(n) => (fmt_int(n), fmt_share(n, s.total())),
+                    None => (String::new(), String::new()),
+                };
+                vec![
+                    label.to_string(),
+                    fmt_int(s.total()),
+                    fmt_int(s.down),
+                    fmt_int(s.up),
+                    fmt_int(s.flat),
+                    fmt_int(s.no_pres),
+                    dis,
+                    share,
+                ]
+            })
+            .collect();
+        tables.push(Table {
+            title: Some("Marks against the stored pressures".into()),
+            desc: DESC_DIRECTION_STORED.into(),
+            headers: ["Mark", "Records", "Stored down", "Stored up", "Flat", "No pressure", "Disagree", "Share"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            rows,
+        });
+
+        let mut plats: Vec<(&String, Stored, Stored, u64)> = d
+            .by_platform
+            .iter()
+            .map(|(code, m)| {
+                let (a, dd) = (m.get("A").copied().unwrap_or_default(), m.get("D").copied().unwrap_or_default());
+                (code, a, dd, a.down + dd.up)
+            })
+            .filter(|x| x.3 > 0)
+            .collect();
+        plats.sort_by(|x, y| y.3.cmp(&x.3).then_with(|| x.0.cmp(y.0)));
+        if !plats.is_empty() {
+            tables.push(Table {
+                title: Some("Platforms".into()),
+                desc: DESC_DIRECTION_PLATFORMS.into(),
+                headers: ["Platform", "A", "A stored down", "A stored up", "D", "D stored up"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                rows: plats
+                    .iter()
+                    .take(DIRECTION_TOP)
+                    .map(|(code, a, dd, _)| {
+                        vec![
+                            code.to_string(),
+                            fmt_int(a.total()),
+                            fmt_int(a.down),
+                            fmt_int(a.up),
+                            fmt_int(dd.total()),
+                            fmt_int(dd.up),
+                        ]
+                    })
+                    .collect(),
+            });
+        }
+    }
+    Ok(Some(Section {
+        level: 1,
+        title: "Direction marks".into(),
+        desc: DESC_DIRECTION.into(),
+        files: vec![path_str(&p.direction)],
+        tables,
+    }))
 }
 
 /// The "Drop upcasts" tables, from the summary, profiles and platforms TSVs
@@ -1272,7 +1473,7 @@ fn stage_table(c: Counts, baseline: Option<Counts>, cleaned: Option<Counts>) -> 
 
 // ── Formatting helpers ────────────────────────────────────────────────────────
 
-fn pct(n: u64, base: u64) -> f64 {
+pub(super) fn pct(n: u64, base: u64) -> f64 {
     if base == 0 {
         f64::NAN
     } else {
@@ -1288,7 +1489,7 @@ fn deleted(pct_of_original: f64) -> f64 {
     }
 }
 
-fn fmt_pct(v: f64) -> String {
+pub(super) fn fmt_pct(v: f64) -> String {
     if v.is_nan() {
         String::new()
     } else {

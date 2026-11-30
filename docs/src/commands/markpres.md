@@ -92,6 +92,32 @@ two can be compared: the Mediterranean global product, for one, stores each
 split cast as a `D` downcast record and an `A` upcast record, but also marks
 some single downcast records `A`.
 
+### Reading the direction report
+
+`<prefix>.direction.tsv` (see [The upcast report](#the-upcast-report)) puts
+the producer's mark beside what the pressures show. Some things to keep in
+mind when reading it:
+
+- **What a record is.** One profile of one source file, before the merge
+  joins records of one time and position. A cast split over a downcast
+  record and an upcast record is two records here, one profile after the
+  merge.
+- **Two views of the pressures.** `stored` is the plain rule a reader would
+  apply by eye: the last pressure against the first. `class` is `markpres`'s
+  view at the settings used: `full` (a downcast and an upcast in one
+  record), `down`, `up`, or `neither` (too short, flat, or too few levels on
+  either side to tell). They agree on most records; `class` also sees full
+  casts, which `stored` calls `down` or `up` by where they end.
+- **Whole files.** The counts are of every record of every file, before the
+  QC and region filters. A global NRT file that feeds several regional
+  products is counted in each.
+- **The mark is the producer's claim.** In the Copernicus products seen so
+  far, `D` records are almost always stored going down, but many `A`
+  records are too: some platforms mark single downcasts `A`. This is why
+  ctddump leaves the decision to the pressures. The summary pages show the
+  counts per product and per platform (see
+  [`report summary`](./report.md) and `report upcast`).
+
 ### The marked copy
 
 Each file is copied with five extra columns, which `concat convert` carries

@@ -235,7 +235,10 @@ after the merge). It writes:
   order, shown in the summary page's **Pressure order** section;
 - `report/convert/upcast/<stem>.profiles.tsv`, `.platforms.tsv`,
   `.summary.tsv` and `.measures.tsv`: the full casts it marked, over whole
-  files, with the settings and the measures that `sweep` reads.
+  files, with the settings and the measures that `sweep` reads;
+- `report/convert/upcast/<stem>.direction.tsv`: every record by its direction
+  mark against its stored order, shown in the summary page's **Direction
+  marks** section and on the cross-product **Full casts** page.
 
 The merge runs `concat convert` with its defaults, so **the merged Parquet has
 each profile's observations sorted by increasing pressure**, and observations
