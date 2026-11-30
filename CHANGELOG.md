@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-11-30
+
 ### Added
 - The summary pages show the direction marks. `report summary` gains a **Direction marks** section after Pressure order, from `markpres`'s `direction.tsv`: records by mark, each mark against the stored order of its pressures with the marks that disagree (`A` records stored going down, `D` records stored going up), and the 10 platforms with the most of them. `report upcast` (the cross-product Full casts page) gains a table with one row per product. Pages built from reports without `direction.tsv` are unchanged
 - Docs: a "Reading the direction report" section on the `markpres` page, and a note in the output schema that the mark is the producer's claim and can contradict the pressures
@@ -438,7 +440,8 @@
 
 Initial import.
 
-[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.39.0...HEAD
+[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.40.0...HEAD
+[0.40.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.37.2...v0.38.0
 [0.37.2]: https://github.com/AIQC-Hub/ctddump/compare/v0.37.1...v0.37.2
