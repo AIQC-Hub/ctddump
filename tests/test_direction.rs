@@ -279,7 +279,7 @@ fn markpres_carries_and_reports_the_marks() {
         })
         .collect();
     assert_eq!(rows, [(5048, "D".to_string(), 396), (5049, "A".to_string(), 847)]);
-    assert_eq!(m.column("profile_no").unwrap().u32().unwrap().n_unique().unwrap() as usize, 3, "FGTO profiles");
+    assert_eq!(m.column("profile_no").unwrap().u32().unwrap().n_unique().unwrap(), 3, "FGTO profiles");
 
     // The pressures decided, as in 0.38: the A upcast record is dropped, the
     // A-marked downcast is kept whole, the D full cast is trimmed.
