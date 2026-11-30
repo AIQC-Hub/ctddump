@@ -18,8 +18,10 @@
 //!   four extra columns ([`upcast::MARK_COLUMNS`]): the record's source
 //!   `profile_no` and each level's source `observation_no` (which survive the
 //!   merge's renumbering), the record's outcome, and `is_upcast` for the levels to
-//!   drop. `--upcast-report` writes the casts found and the measures of every
-//!   record looked at, over whole files.
+//!   drop; and a fifth, `src_direction`, the record's direction mark from the
+//!   source file (`A`, `D`, `U` or `""`). The mark is carried and reported only:
+//!   the pressures alone decide. `--upcast-report` writes the casts found and the
+//!   measures of every record looked at, over whole files.
 //!
 //! Files are processed in parallel on plain worker threads (see
 //! [`process_files_parallel`] for why not rayon). The order check reads each file
@@ -58,7 +60,7 @@ pub struct Opts {
     /// `.summary.tsv`.
     pub order_report: Option<PathBuf>,
     /// Write the upcast reports to `<prefix>.summary.tsv`, `.profiles.tsv`,
-    /// `.platforms.tsv` and `.measures.tsv`.
+    /// `.platforms.tsv`, `.measures.tsv` and `.direction.tsv`.
     pub upcast_report: Option<PathBuf>,
 }
 
@@ -115,6 +117,8 @@ struct ProfState {
     min: f32,
     max: f32,
     any_conv: bool,
+    /// The direction mark of the profile's first row.
+    direction: String,
 }
 
 impl ProfState {
@@ -147,6 +151,7 @@ struct BadProfile {
     pres_min: f32,
     pres_max: f32,
     pres_conv: bool,
+    direction: String,
 }
 
 /// Per-platform counts.
@@ -336,6 +341,7 @@ pub fn run(src: &Path, dest: Option<&Path>, opts: &Opts) -> Result<Option<Totals
     }
     if let Some(prefix) = &opts.upcast_report {
         upcast::write_reports(prefix, Some(&opts.upcast), &mut found, true)?;
+        upcast::write_directions(prefix, &found.directions)?;
     }
     Ok(Some(totals))
 }
@@ -433,6 +439,7 @@ fn check_file(path: &Path, opts: &Opts) -> Result<FileResult, Box<dyn Error>> {
         opt_col(&schema, "latitude", DataType::Float64),
         opt_col(&schema, "pres_qc", DataType::String),
         opt_col(&schema, "pres_conv", DataType::Int8),
+        opt_col(&schema, upcast::COL_DIRECTION, DataType::String),
     ];
 
     let total = scan()?.select([len().alias("n")]).collect()?.column("n")?.u32()?.get(0).unwrap_or(0) as usize;
@@ -456,6 +463,7 @@ fn check_file(path: &Path, opts: &Opts) -> Result<FileResult, Box<dyn Error>> {
         let lat = df.column("latitude")?.f64()?;
         let qc = df.column("pres_qc")?.str()?;
         let conv = df.column("pres_conv")?.i8()?;
+        let dir = df.column(upcast::COL_DIRECTION)?.str()?;
 
         for i in 0..df.height() {
             let (f, p, n) = (fname.get(i).unwrap_or(""), pc.get(i).unwrap_or(""), pn.get(i).unwrap_or(0));
@@ -483,6 +491,7 @@ fn check_file(path: &Path, opts: &Opts) -> Result<FileResult, Box<dyn Error>> {
                         min: f32::INFINITY,
                         max: f32::NEG_INFINITY,
                         any_conv: false,
+                        direction: dir.get(i).unwrap_or("").to_string(),
                     });
                     profs.len() - 1
                 }),
@@ -550,6 +559,7 @@ fn check_file(path: &Path, opts: &Opts) -> Result<FileResult, Box<dyn Error>> {
                 pres_min: st.min,
                 pres_max: st.max,
                 pres_conv: st.any_conv,
+                direction: st.direction.clone(),
             });
         }
     }
@@ -568,10 +578,12 @@ fn process_file(path: &Path, dest: Option<&Path>, opts: &Opts) -> Result<FileRes
     Ok(fr)
 }
 
-/// The four mark columns for rows `off..off + n`.
+/// The mark columns for rows `off..off + n`: the four of
+/// [`upcast::MARK_COLUMNS`], with `src_direction` after the source numbers.
 fn mark_series(
     src_pn: &[u32],
     src_obs: &[Option<u32>],
+    src_dir: &[String],
     outcome: &[Outcome],
     is_upcast: &[bool],
     off: usize,
@@ -582,6 +594,7 @@ fn mark_series(
     vec![
         Series::new(upcast::COL_SRC_PROFILE_NO.into(), &src_pn[r.clone()]),
         Series::new(upcast::COL_SRC_OBSERVATION_NO.into(), &src_obs[r.clone()]),
+        Series::new(upcast::COL_SRC_DIRECTION.into(), &src_dir[r.clone()]),
         Series::new(upcast::COL_OUTCOME.into(), oc),
         Series::new(upcast::COL_IS_UPCAST.into(), &is_upcast[r]),
     ]
@@ -595,7 +608,7 @@ fn mark_file(path: &Path, dest: Option<&Path>, cfg: &UpcastConfig) -> Result<Fou
     };
     let empty = scan()?.slice(0, 0).collect()?;
     let schema = empty.schema();
-    if let Some(c) = upcast::MARK_COLUMNS.iter().find(|c| schema.contains(c)) {
+    if let Some(c) = upcast::MARK_COLUMNS.iter().chain(&[upcast::COL_SRC_DIRECTION]).find(|c| schema.contains(c)) {
         return Err(format!("already has the `{c}` column: it was marked before").into());
     }
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
@@ -618,6 +631,8 @@ fn mark_file(path: &Path, dest: Option<&Path>, cfg: &UpcastConfig) -> Result<Fou
             // Where a cast has valid temperature and salinity.
             opt_col(&schema, "temp", DataType::Float64),
             opt_col(&schema, "psal", DataType::Float64),
+            // The direction marks: reported and carried, never used to decide.
+            opt_col(&schema, upcast::COL_DIRECTION, DataType::String),
         ])
         .collect()?;
     let (marks, found) = upcast::mark(&proj, cfg)?;
@@ -642,12 +657,15 @@ fn mark_file(path: &Path, dest: Option<&Path>, cfg: &UpcastConfig) -> Result<Fou
             })
             .collect()
     };
+    // Each row's record mark; "" where the file has none (or no column).
+    let src_dir: Vec<String> =
+        proj.column(upcast::COL_DIRECTION)?.str()?.into_iter().map(|v| v.unwrap_or("").to_string()).collect();
     drop(proj);
 
     if let Some(dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     }
-    let empty = empty.hstack(&mark_series(&src_pn, &src_obs, &marks.outcome, &marks.is_upcast, 0, 0))?;
+    let empty = empty.hstack(&mark_series(&src_pn, &src_obs, &src_dir, &marks.outcome, &marks.is_upcast, 0, 0))?;
     let out = std::fs::File::create(dest).map_err(|e| format!("Cannot create {}: {}", dest.display(), e))?;
     let mut writer = ParquetWriter::new(out).set_parallel(false).batched(&empty.schema())?;
     let step = common::chunk_rows();
@@ -658,7 +676,7 @@ fn mark_file(path: &Path, dest: Option<&Path>, cfg: &UpcastConfig) -> Result<Fou
         if df.height() != count {
             return Err(format!("read {} rows at row {}, expected {}", df.height(), offset, count).into());
         }
-        let mut df = df.hstack(&mark_series(&src_pn, &src_obs, &marks.outcome, &marks.is_upcast, offset, count))?;
+        let mut df = df.hstack(&mark_series(&src_pn, &src_obs, &src_dir, &marks.outcome, &marks.is_upcast, offset, count))?;
         // The read window may come in several chunks, the marks in one.
         df.align_chunks();
         writer.write_batch(&df)?;
@@ -688,13 +706,13 @@ fn write_profiles(path: &Path, rows: &[BadProfile]) -> Result<(), Box<dyn Error>
     );
     writeln!(
         f,
-        "filename\tplatform_code\tprofile_no\tprofile_timestamp\tprofile_time\tlongitude\tlatitude\tkind\t\
+        "filename\tplatform_code\tprofile_no\tprofile_timestamp\tprofile_time\tlongitude\tlatitude\tkind\tdirection\t\
          n_obs\tn_pres\tn_decreases\tfirst_decrease_obs\tmax_decrease\tpres_first\tpres_last\tpres_min\tpres_max\tpres_conv"
     )?;
     for r in rows {
         writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}",
             r.filename,
             r.platform_code,
             r.profile_no,
@@ -703,6 +721,7 @@ fn write_profiles(path: &Path, rows: &[BadProfile]) -> Result<(), Box<dyn Error>
             r.lon,
             r.lat,
             r.kind.as_str(),
+            r.direction,
             r.n_obs,
             r.n_pres,
             r.n_decreases,

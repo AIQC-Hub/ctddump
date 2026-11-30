@@ -64,6 +64,8 @@ pub struct Variables {
     pub deph_dm: Option<String>,
     /// Per-profile data mode (`profile-level` layout).
     pub data_mode: Option<String>,
+    /// Per-profile direction mark (`A`, `D` or `U`), either layout.
+    pub direction: Option<String>,
 }
 
 /// Where the platform code is read from: at most one of the two.

@@ -4,7 +4,7 @@
 //! sources went through `markpres`, so every row carries the four mark columns
 //! ([`upcast::MARK_COLUMNS`]). The rows with `is_upcast` are dropped, the
 //! `observation_no` of every profile that lost rows is renumbered `1..N` in row
-//! order, and the four columns are removed.
+//! order, and the four columns are removed, with `src_direction` when present.
 //!
 //! The reports count the casts from the rows this file still holds, so they
 //! describe the data that is kept: after `filter` and `dropqc`, inside the
@@ -173,7 +173,12 @@ pub fn run(src: &Path, dest: &Path, report: Option<&Path>) -> Result<Stats, Box<
     if let Some(dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     }
-    let out_empty = empty.drop_many(upcast::MARK_COLUMNS);
+    // The mark columns, and `src_direction` when markpres (0.39 on) wrote it.
+    let mut to_drop: Vec<&str> = upcast::MARK_COLUMNS.to_vec();
+    if schema.contains(upcast::COL_SRC_DIRECTION) {
+        to_drop.push(upcast::COL_SRC_DIRECTION);
+    }
+    let out_empty = empty.drop_many(to_drop.iter().copied());
     let out = std::fs::File::create(dest).map_err(|e| format!("Cannot create {}: {}", dest.display(), e))?;
     let mut writer = ParquetWriter::new(out).set_parallel(false).batched(&out_empty.schema())?;
     let renumber = schema.contains("observation_no") && !touched.is_empty();
@@ -186,7 +191,7 @@ pub fn run(src: &Path, dest: &Path, report: Option<&Path>) -> Result<Stats, Box<
         let df = scan()?.slice(offset as i64, count as IdxSize).collect()?;
         let up = df.column(upcast::COL_IS_UPCAST)?.bool()?;
         let keep: BooleanChunked = up.into_iter().map(|v| Some(!v.unwrap_or(false))).collect();
-        let mut kept = df.filter(&keep)?.drop_many(upcast::MARK_COLUMNS);
+        let mut kept = df.filter(&keep)?.drop_many(to_drop.iter().copied());
         stats.n_dropped += (df.height() - kept.height()) as u64;
         if renumber && kept.height() > 0 {
             let pc = kept.column("platform_code")?.cast(&DataType::String)?;
@@ -253,6 +258,8 @@ fn casts_of(groups: Vec<(GroupMeta, BTreeMap<u32, RecAcc>)>) -> Found {
                 m: upcast::measure(&vals, &cfg),
                 // The outcomes are already decided: validity is not needed.
                 valid: Default::default(),
+                // The measures are not written here, so the mark is not needed.
+                direction: String::new(),
             });
             outcomes.push(r.outcome);
         }

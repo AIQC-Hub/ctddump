@@ -28,8 +28,8 @@
 #   help        Show this help.
 #
 # The marked copies of the per-file Parquet go to $OUT/convert/marked/, and
-# carry four columns (src_profile_no, src_observation_no, upcast_outcome,
-# is_upcast) through the merge. clean_data.sh's droppres drops the marked
+# carry five columns (src_profile_no, src_observation_no, src_direction,
+# upcast_outcome, is_upcast) through the merge. clean_data.sh's droppres drops the marked
 # upcast levels and removes the columns.
 #
 # Regions:  arctic  baltic  mediterranean   (default: all three; "all" also works)

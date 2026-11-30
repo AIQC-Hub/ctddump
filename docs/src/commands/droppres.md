@@ -10,7 +10,8 @@ ctddump droppres [--report <PREFIX>] <src> <dest>
 `<src>` is a merged Parquet file built from per-file Parquet that went through
 `markpres`, so every row carries the four mark columns (`src_profile_no`,
 `src_observation_no`, `upcast_outcome`, `is_upcast`). A file without them is
-refused.
+refused. ctddump 0.39 and later add a fifth, `src_direction`; a file marked
+without it (by 0.38) is accepted.
 
 ## What it does
 
@@ -18,7 +19,8 @@ refused.
   cast in one record, and the upcast records of a cast split over records.
 - Renumbers `observation_no` `1..N`, in row order, in every profile that lost
   rows. Other profiles are untouched.
-- Removes the four mark columns, so the output has the merge's usual schema.
+- Removes the mark columns (with `src_direction`), so the output has the
+  merge's usual schema. The `direction` column itself stays.
 
 ## Where in the pipeline
 

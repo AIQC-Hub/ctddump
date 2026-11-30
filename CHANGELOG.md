@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-11-30
+
+### Added
+- The direction marks of the Copernicus files are read and carried, but not used to decide. The in situ format has a per-record `DIRECTION` (`A` ascending, `D` descending, `U` unknown, `" "` fill), `DIRECTION(TIME)` in the NRT files and `DIRECTION(N_PROF)` in some CORA files. The Mediterranean global product stores each split cast as a `D` downcast record and an `A` upcast record, and also marks some single downcast records `A`, so the mark is reported beside the pressures for comparison:
+  - `convert` and `batch convert` write a `direction` column (`String`, after `position_qc`): the profile's `A`, `D` or `U`, or `""` when the file has no `DIRECTION` or the cell is a fill value. The `generic` format reads `DIRECTION` too, or the variable `[variables] direction` names (`""` for none)
+  - `markpres` adds a fifth column to its marked copy, `src_direction` (the source record's mark, kept per observation as `src_profile_no` is), which `concat convert` carries and `droppres` removes. `droppres` still accepts files marked by 0.38, which lack it
+  - `markpres --upcast-report`: the measures TSV gains a `direction` column (after `outcome`), for the records it already lists. A new `<prefix>.direction.tsv` counts every record, listed or not, by platform, mark, stored order (first against last pressure) and class, so a plain downcast marked `A` is counted there
+  - `markpres --order-report`: the profiles TSV gains a `direction` column (after `kind`)
+  - `sqlite` exports `direction` with the observations, since a merged profile can join records marked differently
+
+### Changed
+- The pressures still decide which pass of a full cast is kept: the casts found, the levels marked and the profiles and observations kept are those of 0.38.0. The Parquet schema gains `direction` (every converted and merged file, and the cleaned and de-duplicated outputs) and `src_direction` (between `markpres` and `droppres`)
+
 ## [0.38.0] - 2026-11-29
 
 ### Added
@@ -421,7 +434,8 @@
 
 Initial import.
 
-[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.38.0...HEAD
+[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.39.0...HEAD
+[0.39.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.37.2...v0.38.0
 [0.37.2]: https://github.com/AIQC-Hub/ctddump/compare/v0.37.1...v0.37.2
 [0.37.1]: https://github.com/AIQC-Hub/ctddump/compare/v0.37.0...v0.37.1

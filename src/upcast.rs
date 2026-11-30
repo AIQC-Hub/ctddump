@@ -351,19 +351,45 @@ pub struct MeasureRow {
     pub m: Measures,
     pub valid: Valid,
     pub outcome: Outcome,
+    /// The record's direction mark (`A`, `D`, `U`, or `""` for none).
+    pub direction: String,
 }
+
+/// Records counted by `(platform_code, direction, stored, class)`: the mark,
+/// the stored order ([`stored_order`]) and the class at the settings
+/// ([`Measures::class`], or `no_pres`).
+pub type DirectionTally = BTreeMap<(String, String, &'static str, &'static str), u64>;
 
 /// Everything the step found: the casts handled and the records looked at.
 #[derive(Debug, Default)]
 pub struct Found {
     pub casts: Vec<CastRow>,
     pub measures: Vec<MeasureRow>,
+    /// Every record, by direction mark against its pressures (`markpres` only:
+    /// a recount sees only the measured records).
+    pub directions: DirectionTally,
 }
 
 impl Found {
     pub fn extend(&mut self, o: Found) {
         self.casts.extend(o.casts);
         self.measures.extend(o.measures);
+        for (k, v) in o.directions {
+            *self.directions.entry(k).or_insert(0) += v;
+        }
+    }
+}
+
+/// Which way a record is stored, by its first and last finite pressures (the
+/// rule a reader would apply by eye): `down` when the last is deeper, `up` when
+/// it is shallower, `flat` when they are equal (a single level too), `no_pres`
+/// without a finite pressure.
+pub fn stored_order(m: Option<&Measures>) -> &'static str {
+    match m {
+        None => "no_pres",
+        Some(m) if m.last > m.first => "down",
+        Some(m) if m.last < m.first => "up",
+        Some(_) => "flat",
     }
 }
 
@@ -371,6 +397,8 @@ impl Found {
 struct Record {
     profile_no: u32,
     rows: Vec<usize>,
+    /// The direction mark of the record's first row.
+    direction: String,
 }
 
 /// Valid (present, not NaN) temperature and salinity values among the levels
@@ -403,6 +431,9 @@ pub struct RecInfo {
     pub m: Option<Measures>,
     /// Valid temperature and salinity, before and after the deepest level.
     pub valid: Valid,
+    /// The record's direction mark (`A`, `D`, `U`, or `""` for none). Reported
+    /// only: the pressures alone decide.
+    pub direction: String,
 }
 
 /// The group key shared by the records `concat` would join, kept apart by file.
@@ -497,7 +528,8 @@ fn loses_a_variable(recs: &[RecInfo], outcomes: &[Outcome]) -> bool {
 
 /// Add one decided group to `found`: a [`MeasureRow`] per record when any record
 /// has levels after its deepest (a group where none has can never be handled, at
-/// any setting), and a [`CastRow`] when the group was handled.
+/// any setting), and a [`CastRow`] when the group was handled. Every record's
+/// direction mark is counted apart, in [`Found::directions`].
 pub fn report_group(meta: &GroupMeta, recs: &[RecInfo], outcomes: &[Outcome], case: Option<CastCase>, found: &mut Found) {
     if recs.iter().any(|r| r.m.is_some_and(|m| m.n_after > 0)) {
         for (r, o) in recs.iter().zip(outcomes) {
@@ -514,6 +546,7 @@ pub fn report_group(meta: &GroupMeta, recs: &[RecInfo], outcomes: &[Outcome], ca
                 m,
                 valid: r.valid,
                 outcome: *o,
+                direction: r.direction.clone(),
             });
         }
     }
@@ -579,6 +612,12 @@ pub const COL_SRC_OBSERVATION_NO: &str = "src_observation_no";
 pub const COL_OUTCOME: &str = "upcast_outcome";
 pub const COL_IS_UPCAST: &str = "is_upcast";
 pub const MARK_COLUMNS: [&str; 4] = [COL_SRC_PROFILE_NO, COL_SRC_OBSERVATION_NO, COL_OUTCOME, COL_IS_UPCAST];
+/// The source record's direction mark, which `markpres` (from 0.39) adds beside
+/// the four columns above and `droppres` removes. Optional for `droppres`, so a
+/// file marked by 0.38 is still accepted.
+pub const COL_SRC_DIRECTION: &str = "src_direction";
+/// The per-profile direction column written by `convert`.
+pub const COL_DIRECTION: &str = "direction";
 
 /// Per-row marks for one frame, in its row order.
 #[derive(Debug, Default)]
@@ -630,6 +669,12 @@ pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dy
     let (temp_s, psal_s) = (var("temp")?, var("psal")?);
     let (temp, psal) = (temp_s.f64()?, psal_s.f64()?);
     let ok = |c: &Float64Chunked, r: usize| c.get(r).is_some_and(|v| !v.is_nan());
+    // The direction marks (reported, never used to decide); none without the column.
+    let dir_s = match df.column(COL_DIRECTION) {
+        Ok(c) => c.cast(&DataType::String)?,
+        Err(_) => Series::full_null(COL_DIRECTION.into(), h, &DataType::String),
+    };
+    let dir = dir_s.str()?;
 
     // Group key -> records (in first-seen order); record key -> index.
     type GroupKey = (String, String, Option<i64>, u64, u64);
@@ -654,7 +699,7 @@ pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dy
                     groups.push((key, Vec::new()));
                     groups.len() - 1
                 });
-                groups[g].1.push(Record { profile_no: n, rows: Vec::new() });
+                groups[g].1.push(Record { profile_no: n, rows: Vec::new(), direction: dir.get(i).unwrap_or("").to_string() });
                 (g, groups[g].1.len() - 1)
             }),
         };
@@ -691,10 +736,21 @@ pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dy
                     }
                 }
             }
-            recs.push(RecInfo { profile_no: rec.profile_no, n_obs: rec.rows.len(), n_rows_after, m, valid });
+            recs.push(RecInfo {
+                profile_no: rec.profile_no,
+                n_obs: rec.rows.len(),
+                n_rows_after,
+                m,
+                valid,
+                direction: rec.direction.clone(),
+            });
             cuts.push(cut);
         }
         let (outcomes, case) = decide(&mut recs, cfg);
+        for r in &recs {
+            let class = r.m.as_ref().map_or("no_pres", Measures::class);
+            *found.directions.entry((p.clone(), r.direction.clone(), stored_order(r.m.as_ref()), class)).or_insert(0) += 1;
+        }
         for ((rec, o), cut) in records.iter().zip(&outcomes).zip(&cuts) {
             for &r in &rec.rows {
                 marks.outcome[r] = *o;
@@ -748,6 +804,8 @@ pub fn recount(measures_tsv: &Path, cfg: &UpcastConfig) -> Result<Found, Box<dyn
         })?;
     }
     let bad = |line: usize, col: &str, v: &str| format!("{}:{}: bad {} `{}`", measures_tsv.display(), line, col, v);
+    // Optional: a TSV from 0.38 has no direction marks.
+    let dir_idx = header.iter().position(|h| *h == COL_DIRECTION);
 
     type GroupKey = (String, String, String, u64, u64);
     let mut groups: Vec<(GroupMeta, Vec<RecInfo>)> = Vec::new();
@@ -819,6 +877,7 @@ pub fn recount(measures_tsv: &Path, cfg: &UpcastConfig) -> Result<Found, Box<dyn
                 psal_down: parse!(19, usize),
                 psal_up: parse!(20, usize),
             },
+            direction: dir_idx.and_then(|c| fields.get(c)).map_or_else(String::new, |v| v.to_string()),
         });
     }
     let mut found = Found::default();
@@ -1004,6 +1063,18 @@ pub fn write_reports(
     Ok(())
 }
 
+/// Write `<prefix>.direction.tsv`: records by platform, direction mark (empty
+/// for none), stored order and class, one row per combination that occurs.
+pub fn write_directions(prefix: &Path, tally: &DirectionTally) -> Result<(), Box<dyn Error>> {
+    let mut f = create(&with_suffix(prefix, ".direction.tsv"))?;
+    writeln!(f, "platform_code\tdirection\tstored\tclass\tn_records")?;
+    for ((pc, dir, stored, class), n) in tally {
+        writeln!(f, "{pc}\t{dir}\t{stored}\t{class}\t{n}")?;
+    }
+    f.flush()?;
+    Ok(())
+}
+
 /// Write `<prefix>.measures.tsv`, sorted by platform, file and record.
 fn write_measures(prefix: &Path, ms: &mut [MeasureRow]) -> Result<(), Box<dyn Error>> {
     ms.sort_by(|a, b| (&a.platform_code, &a.filename, a.profile_no).cmp(&(&b.platform_code, &b.filename, b.profile_no)));
@@ -1012,14 +1083,14 @@ fn write_measures(prefix: &Path, ms: &mut [MeasureRow]) -> Result<(), Box<dyn Er
         f,
         "filename\tplatform_code\tprofile_no\tprofile_timestamp\tlongitude\tlatitude\tn_obs\tn_pres\t\
          pres_first\tpres_last\tpres_min\tpres_max\tdeepest_index\tn_after\tdescent_dbar\tdescent_share\t\
-         rise_dbar\trise_share\tclass\toutcome\tpres_min_before\tpres_min_after\tn_rows_after\t\
+         rise_dbar\trise_share\tclass\toutcome\tdirection\tpres_min_before\tpres_min_after\tn_rows_after\t\
          n_temp_down\tn_temp_up\tn_psal_down\tn_psal_up"
     )?;
     for r in ms.iter() {
         let m = &r.m;
         writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.filename,
             r.platform_code,
             r.profile_no,
@@ -1040,6 +1111,7 @@ fn write_measures(prefix: &Path, ms: &mut [MeasureRow]) -> Result<(), Box<dyn Er
             fmt_f(m.rise_share()),
             m.class(),
             r.outcome.as_str(),
+            r.direction,
             m.min_before.map(|v| v.to_string()).unwrap_or_default(),
             m.min_after.map(|v| v.to_string()).unwrap_or_default(),
             r.n_rows_after,

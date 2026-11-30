@@ -13,6 +13,7 @@ from different sources can be merged directly.
 | `longitude` / `latitude` | `f32` (NRT) / `f64` (CORA) | `generic`: as NRT for `time-depth`, as CORA for `profile-level` |
 | `profile_longitude` / `profile_latitude` | `f32` (NRT) / `f64` (CORA) | from `PRECISE_*` or expanded `DEPLOY_*`; NaN when unavailable (always for `generic`) |
 | `time_qc` / `position_qc` | `String` | `""` if absent |
+| `direction` | `String` | the profile's direction mark: `A`, `D` or `U`; `""` when there is none (see [Direction](#direction)) |
 | `filename` | `String` | source file stem |
 | `temp`, `psal`, `pres`, `deph` | `f32` | NaN where missing |
 | `temp_qc`, `psal_qc`, `pres_qc`, `deph_qc` | `String` | single-char flag; `""` if missing |
@@ -64,7 +65,7 @@ not increasing in pressure, run [`markpres`](./commands/markpres.md) with
 
 ### The upcast mark columns
 
-Between `markpres` and `droppres`, every row carries four more columns. They
+Between `markpres` and `droppres`, every row carries five more columns. They
 are removed by `droppres`, so the cleaned and de-duplicated files have the
 schema above.
 
@@ -72,8 +73,34 @@ schema above.
 |--------|------|---------|
 | `src_profile_no` | `u32` | the record's `profile_no` in the source file |
 | `src_observation_no` | `u32` | the level's `observation_no` in the source file: its stored order, which survives the merge's sort |
+| `src_direction` | `String` | the record's direction mark, as in `direction` |
 | `upcast_outcome` | `String` | the record's outcome: `trimmed`, `dropped`, `kept_down`, `kept_up_only`, `kept_whole` or `sorted` |
 | `is_upcast` | `bool` | `true` for a level `droppres` drops |
+
+## Direction
+
+The Copernicus in situ files have a per-record variable that says which way
+the record was taken: `DIRECTION(TIME)` in the NRT files and `DIRECTION(N_PROF)`
+in some CORA files. `direction` copies it to every observation of the profile:
+
+| Code | Meaning |
+|------|---------|
+| `A` | ascending profile (an upcast) |
+| `D` | descending profile (a downcast) |
+| `U` | unknown |
+
+A fill cell (`" "`), any other character, and a file without the variable give
+`""`. Of the products the pipeline reads, the Mediterranean global and regional
+NRT files and the Arctic global NRT files carry it; the Baltic and Arctic
+regional NRT files and the CORA files do not. The `generic` format reads a
+variable named `DIRECTION` too, or the one `[variables] direction` names.
+
+ctddump copies the mark and never uses it to decide anything: which pass of a
+full cast is kept is decided from the stored pressures (see
+[`markpres`](./commands/markpres.md)), which the mark does not always agree
+with. The merge joins records of one time and position into one profile, and
+`direction` stays with each row, so a joined profile can hold rows of different
+marks (a downcast `D` and an upcast `A`).
 
 ## Data mode
 

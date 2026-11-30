@@ -70,7 +70,8 @@ pub enum Commands {
         #[arg(long, value_name = "PREFIX")]
         order_report: Option<PathBuf>,
         /// Write the casts found and the records looked at to <PREFIX>.summary.tsv,
-        /// .profiles.tsv, .platforms.tsv and .measures.tsv
+        /// .profiles.tsv, .platforms.tsv and .measures.tsv, and every record by
+        /// direction mark, stored order and class to .direction.tsv
         #[arg(long, value_name = "PREFIX")]
         upcast_report: Option<PathBuf>,
         /// Source: a directory of Parquet files (as for `concat convert`) or one file

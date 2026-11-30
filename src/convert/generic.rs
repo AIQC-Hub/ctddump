@@ -172,6 +172,12 @@ impl GenericConfig {
         if layout == Layout::ProfileLevel && !data_mode.is_empty() {
             per_profile(&data_mode)?;
         }
+        // Direction marks: optional. A named variable must be per-profile; the
+        // default name is read only when it fits (else left empty, with a warning).
+        let direction = name_or(&v.direction, "DIRECTION").unwrap_or_default();
+        if v.direction.is_some() && !direction.is_empty() {
+            per_profile(&direction)?;
+        }
         if let Some(dm) = &defaults.data_mode {
             if !matches!(dm.as_str(), "R" | "A" | "D") {
                 return Err(format!("[defaults] data_mode must be \"R\", \"A\" or \"D\", not \"{dm}\"").into());
@@ -218,6 +224,7 @@ impl GenericConfig {
             pres,
             deph,
             data_mode,
+            direction,
             qc_type: self.qc_type.clone(),
             defaults: Defaults {
                 platform_code: defaults.platform_code.clone(),
