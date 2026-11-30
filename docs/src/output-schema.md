@@ -98,7 +98,11 @@ variable named `DIRECTION` too, or the one `[variables] direction` names.
 ctddump copies the mark and never uses it to decide anything: which pass of a
 full cast is kept is decided from the stored pressures (see
 [`markpres`](./commands/markpres.md)), which the mark does not always agree
-with. The merge joins records of one time and position into one profile, and
+with. Treat it as the producer's claim: in the Copernicus products, `D` is
+almost always right, but some platforms mark plain downcasts `A`. `markpres`
+counts how often each mark agrees with the pressures, and the summary pages
+show it (see
+[Reading the direction report](./commands/markpres.md#reading-the-direction-report)). The merge joins records of one time and position into one profile, and
 `direction` stays with each row, so a joined profile can hold rows of different
 marks (a downcast `D` and an upcast `A`).
 

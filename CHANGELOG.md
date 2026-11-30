@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+- The summary pages show the direction marks. `report summary` gains a **Direction marks** section after Pressure order, from `markpres`'s `direction.tsv`: records by mark, each mark against the stored order of its pressures with the marks that disagree (`A` records stored going down, `D` records stored going up), and the 10 platforms with the most of them. `report upcast` (the cross-product Full casts page) gains a table with one row per product. Pages built from reports without `direction.tsv` are unchanged
+- Docs: a "Reading the direction report" section on the `markpres` page, and a note in the output schema that the mark is the producer's claim and can contradict the pressures
+
 ## [0.39.0] - 2026-11-30
 
 ### Added

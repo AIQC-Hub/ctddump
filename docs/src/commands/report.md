@@ -97,6 +97,7 @@ paths under `--report-dir` (default `report`) and `--out-dir` (default `output`)
 | File summary | `report/header/<stem>.yaml.tsv` |
 | Conversion | `report/convert/<stem>.parquet.tsv` |
 | Pressure order | `report/convert/checkpres/<stem>.summary.tsv` and `.platforms.tsv` (from `markpres --order-report`) |
+| Direction marks | `report/convert/upcast/<stem>.direction.tsv` (from `markpres --upcast-report`) |
 | Cleaning → Drop bad QC | `report/clean/dropqc/<stem>.parquet.tsv` |
 | Cleaning → Filter by region | `report/clean/filter/<stem>.parquet.tsv` |
 | Cleaning → Drop upcasts | `report/clean/droppres/<stem>.parquet.tsv`, and `<stem>.summary.tsv`, `.profiles.tsv` and `.platforms.tsv` there (from `droppres --report`), with the settings from `report/convert/upcast/<stem>.summary.tsv` (from `markpres --upcast-report`) |
@@ -137,6 +138,16 @@ of all profiles, and the platforms and files that have any. When there are such
 profiles, a **Platforms** table lists the 10 platforms with the most, with their
 share of the platform's profiles and the dates of the first and last one. The
 full lists stay in the order-report TSVs.
+
+The **Direction marks** section comes from the same `markpres` run: every
+source record counted by the direction mark its file gives it (`A`, `D`, `U`
+or none). A first table gives the records per mark. When any record has a
+mark, a second table sets each mark against the stored order of its
+pressures (down, up, flat, no pressure) and counts the marks that disagree:
+`A` records stored going down and `D` records stored going up. A **Platforms**
+table then lists the 10 platforms with the most such records. The counts are
+over whole source files, before the QC and region filters. See
+[Reading the direction report](./markpres.md#reading-the-direction-report).
 
 The **Filter by region** section carries a second table, **Bounding box**, with the
 minimum and maximum longitude and latitude of the profiles that survived the
@@ -217,6 +228,7 @@ out, and so is any section whose files are absent.
 | Section | Source file(s) |
 |---------|----------------|
 | By product | `clean/droppres/<stem>.summary.tsv` of each product, with a total row; the settings from `convert/upcast/<stem>.summary.tsv` |
+| Direction marks | `convert/upcast/<stem>.direction.tsv` of each product: records by mark, and the `A` records stored going down and `D` records stored going up, with their shares. No total row: products that share source files (the global NRT files in every region they visit) count those records in each |
 | Settings | `convert/upcast/sweep/L<levels>_R<rise>_D<dbar>/<stem>.summary.tsv`: the counts over whole files at the defaults and with one setting changed at a time, written by `convert_data.sh sweep`, with how far the split count moves |
 | Casts to check | `convert/upcast/check.tsv` (or `--check TSV`), looked up in each product's `convert/upcast/<stem>.profiles.tsv` |
 

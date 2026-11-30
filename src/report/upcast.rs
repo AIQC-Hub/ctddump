@@ -10,6 +10,8 @@
 //!   for the casts to check, and `sweep/L<levels>_R<rise>_D<dbar>/<stem>.summary.tsv`,
 //!   the same summaries at other settings (written by `convert_data.sh sweep`),
 //!   when present;
+//! - `<stem>.direction.tsv` there, also from `markpres`: every record by its
+//!   direction mark against its stored order, when present;
 //! - a list of casts to check (`check.tsv` there, or `--check`), when present:
 //!   columns `filename` and `profile_no`, and optionally `stem` (limit the lookup
 //!   to one product) and `expected` (free text shown beside the result).
@@ -23,7 +25,10 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use super::summary::{fmt_int, fmt_pres_range, parse_u64, path_str, render_html, render_md, Section, Table, Tsv};
+use super::summary::{
+    disagree, fmt_int, fmt_pres_range, fmt_share, parse_u64, path_str, render_html, render_md, Directions, Section,
+    Table, Tsv, MARKS,
+};
 use crate::cli::SummaryFormat;
 
 /// Everything [`run`] needs.
@@ -115,6 +120,7 @@ pub fn run(o: Opts) -> Result<(), Box<dyn Error>> {
     let dir = upcast_dir(o.report_dir);
     let mut sections = Vec::new();
     sections.extend(products_section(&o.report_dir.join("clean/droppres"), &dir, o.stems)?);
+    sections.extend(direction_section(&dir, o.stems)?);
     sections.extend(sweep_section(&dir, o.stems)?);
     let default_check = dir.join("check.tsv");
     let check = o.check.map(Path::to_path_buf).or_else(|| default_check.exists().then_some(default_check));
@@ -220,6 +226,63 @@ fn products_section(
                 "Levels dropped",
                 "Platforms",
                 "Files",
+            ]),
+            rows,
+        }],
+    }))
+}
+
+const DESC_DIRECTION: &str = "The direction mark of every source record (`DIRECTION`: A ascending, \
+    D descending, U unknown), over whole files before the QC and region filters. A mark disagrees \
+    with the stored pressures when an A record is stored going down (its last pressure deeper than \
+    its first) or a D record going up. The marks are reported only: which pass of a full cast is kept \
+    is decided from the pressures. Products that share source files (the global NRT files feed \
+    every region they visit) count those records in each, so the rows are not summed.";
+
+/// One row per product with a `direction.tsv`: records by mark, and the marks
+/// that disagree with the stored order.
+fn direction_section(dir: &Path, stems: &[(String, String)]) -> Result<Option<Section>, Box<dyn Error>> {
+    let mut rows = Vec::new();
+    let mut files = Vec::new();
+    for (stem, label) in stems {
+        let path = dir.join(format!("{stem}.direction.tsv"));
+        if !path.exists() {
+            continue;
+        }
+        let d = Directions::read(&path)?;
+        let mut row = vec![label.clone(), fmt_int(d.records())];
+        row.extend(MARKS.iter().map(|(m, _)| fmt_int(d.of(m).total())));
+        for m in ["A", "D"] {
+            let s = d.of(m);
+            let n = disagree(m, &s).unwrap_or(0);
+            row.push(fmt_int(n));
+            row.push(if s.total() > 0 { fmt_share(n, s.total()) } else { String::new() });
+        }
+        rows.push(row);
+        files.push(path_str(&path));
+    }
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Section {
+        level: 1,
+        title: "Direction marks".into(),
+        desc: DESC_DIRECTION.into(),
+        files,
+        tables: vec![Table {
+            title: None,
+            desc: String::new(),
+            headers: strs(&[
+                "Product",
+                "Records",
+                "A",
+                "D",
+                "U",
+                "None",
+                "A stored down",
+                "% of A",
+                "D stored up",
+                "% of D",
             ]),
             rows,
         }],
