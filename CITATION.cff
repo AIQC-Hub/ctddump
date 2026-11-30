@@ -20,5 +20,5 @@ keywords:
   - NetCDF
   - Parquet
   - Copernicus Marine
-version: "0.38.0"
-date-released: "2026-11-29"
+version: "0.39.0"
+date-released: "2026-11-30"
