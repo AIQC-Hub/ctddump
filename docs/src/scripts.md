@@ -226,8 +226,9 @@ per-file Parquet of each unit (`output/convert/<region>/<product>/`, kept
 after the merge). It writes:
 
 - a marked copy to `output/convert/marked/<region>/<product>/`, which is what
-  the merge reads: four extra columns mark the upcast levels of full down-and-up
-  casts and keep each level's source record and order through the merge;
+  the merge reads: five extra columns mark the upcast levels of full down-and-up
+  casts and keep each level's source record, order and direction mark through
+  the merge;
   `clean_data.sh`'s `droppres` drops the marked levels and removes the columns;
 - `report/convert/checkpres/<stem>.profiles.tsv`, `.platforms.tsv` and
   `.summary.tsv`: the profiles whose pressure does not increase in the source

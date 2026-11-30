@@ -48,6 +48,7 @@ CREATE TABLE observation (
   observation_id INTEGER PRIMARY KEY,
   profile_id     INTEGER NOT NULL REFERENCES profile(profile_id),
   observation_no INTEGER NOT NULL,
+  direction      TEXT,
   temp REAL, temp_qc TEXT, temp_dm TEXT,
   psal REAL, psal_qc TEXT, psal_dm TEXT,
   pres REAL, pres_qc TEXT, pres_dm TEXT, pres_conv INTEGER,

@@ -65,6 +65,9 @@ pub struct SourceSpec {
     pub deph: Param,
     /// Per-profile data-mode variable (profile-level layout only).
     pub data_mode: String,
+    /// Per-profile direction mark (`A` ascending, `D` descending, `U` unknown);
+    /// `""` when the source has none.
+    pub direction: String,
     /// QC storage type; `None` detects it from each variable's NetCDF type.
     pub qc_type: Option<QcType>,
     pub defaults: Defaults,
@@ -94,6 +97,7 @@ impl SourceSpec {
             pres: Param::conventional("PRES"),
             deph: Param::conventional("DEPH"),
             data_mode: "DATA_MODE".to_string(),
+            direction: "DIRECTION".to_string(),
             qc_type: Some(QcType::Int),
             defaults: Defaults::default(),
             cf_decode: false,

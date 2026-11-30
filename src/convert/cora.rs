@@ -36,6 +36,9 @@ pub(crate) fn write_parquet(
     // Once per file: a missing per-profile data-mode variable leaves every `_dm`
     // cell empty; say so rather than let it pass for real-time.
     common::warn_dm_notes(basename, &common::dm_note_profile_level(file, spec).into_iter().collect::<Vec<_>>());
+    if let Some(note) = common::direction_note(file, spec) {
+        eprintln!("warning: {basename}: {note}");
+    }
 
     let out_file = std::fs::File::create(target_file)?;
 
@@ -91,6 +94,9 @@ fn collect_cora_chunk(
     let qc_type = spec.qc_type.as_ref();
     let time_qc: Vec<String> = common::read_qc_coord_chunk(file, spec.time_qc.as_deref(), qc_type, prof_offset, prof_count, n_levels)?;
     let position_qc: Vec<String> = common::read_qc_coord_chunk(file, spec.position_qc.as_deref(), qc_type, prof_offset, prof_count, n_levels)?;
+
+    // Direction mark of each profile (`DIRECTION(N_PROF)` in the newer files).
+    let direction: Vec<String> = common::get_direction_chunk(file, spec, prof_offset, prof_count, n_levels)?;
 
     let filename: Vec<String> = vec![basename.to_string(); vec_size];
 
@@ -151,6 +157,7 @@ fn collect_cora_chunk(
     let profile_latitude = common::retain_by_mask(profile_latitude, &keep);
     let time_qc = common::retain_by_mask(time_qc, &keep);
     let position_qc = common::retain_by_mask(position_qc, &keep);
+    let direction = common::retain_by_mask(direction, &keep);
     let filename = common::retain_by_mask(filename, &keep);
     let temp = common::retain_by_mask(temp, &keep);
     let temp_qc = common::retain_by_mask(temp_qc, &keep);
@@ -177,6 +184,7 @@ fn collect_cora_chunk(
         Series::new("profile_latitude".into(), profile_latitude),
         Series::new("time_qc".into(), time_qc),
         Series::new("position_qc".into(), position_qc),
+        Series::new("direction".into(), direction),
         Series::new("filename".into(), filename),
         Series::new("temp".into(), temp),
         Series::new("temp_qc".into(), temp_qc),

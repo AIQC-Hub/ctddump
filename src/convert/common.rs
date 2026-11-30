@@ -785,6 +785,60 @@ pub fn dm_note_profile_level(file: &netcdf::File, spec: &SourceSpec) -> Option<S
     })
 }
 
+/// Map one direction character to its output string: `A` (ascending), `D`
+/// (descending) or `U` (unknown) as stored; anything else (the `' '` fill
+/// value, `'\0'`, junk) is no mark and maps to `""`.
+pub fn direction_from_char(c: char) -> String {
+    match c {
+        'A' | 'D' | 'U' => c.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Whether `var_name` can be read as a per-profile direction mark: a `char`
+/// variable over the profile dimension (or a scalar one).
+fn direction_readable(file: &netcdf::File, var_name: &str, profile_dim: &str) -> Option<bool> {
+    let var = file.variable(var_name)?;
+    let dims: Vec<String> = var.dimensions().iter().map(|d| d.name()).collect();
+    let shape_ok = dims.is_empty() || dims == [profile_dim] || var.len() == 1;
+    Some(shape_ok && var.vartype() == NcVariableType::Char)
+}
+
+/// Why the direction column of a file is left empty although the file has the
+/// variable (wrong type or shape), or `None` when it is read or simply absent.
+pub fn direction_note(file: &netcdf::File, spec: &SourceSpec) -> Option<String> {
+    if spec.direction.is_empty() {
+        return None;
+    }
+    match direction_readable(file, &spec.direction, &spec.profile_dim) {
+        Some(false) => Some(format!(
+            "{} is not a char variable over {}; direction left empty",
+            spec.direction, spec.profile_dim
+        )),
+        _ => None,
+    }
+}
+
+/// Read the profile slice `[prof_offset, prof_offset + prof_count)` of the
+/// per-profile direction variable (`DIRECTION(TIME)` in NRT, `DIRECTION(N_PROF)`
+/// in CORA) and tile each mark `obs_len` times (see [`direction_from_char`]).
+/// An absent, unnamed or unreadable variable gives `""` everywhere.
+pub fn get_direction_chunk(
+    file: &netcdf::File,
+    spec: &SourceSpec,
+    prof_offset: usize,
+    prof_count: usize,
+    obs_len: usize,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let n = prof_count * obs_len;
+    if spec.direction.is_empty() || direction_readable(file, &spec.direction, &spec.profile_dim) != Some(true) {
+        return Ok(vec![String::new(); n]);
+    }
+    let raw: Vec<NcChar> =
+        get_coordinate_value_chunk(file, &spec.direction, prof_offset, prof_count, obs_len, NcChar(b' ' as i8))?;
+    Ok(raw.iter().map(|&NcChar(c)| direction_from_char(c as u8 as char)).collect())
+}
+
 /// Print the data-mode notes for one file as a single warning line.
 pub fn warn_dm_notes(basename: &str, notes: &[String]) {
     if !notes.is_empty() {

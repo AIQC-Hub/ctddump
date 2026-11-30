@@ -106,8 +106,10 @@ const PROFILE_STD: [&str; 9] = [
 ];
 
 /// Standard observation-grain columns, in the order they appear in the table.
-const OBS_STD: [&str; 13] = [
-    "temp", "temp_qc", "temp_dm", "psal", "psal_qc", "psal_dm", "pres", "pres_qc", "pres_dm",
+/// `direction` is the source record's mark, so it is per observation: after the
+/// merge, one profile can join records marked differently.
+const OBS_STD: [&str; 14] = [
+    "direction", "temp", "temp_qc", "temp_dm", "psal", "psal_qc", "psal_dm", "pres", "pres_qc", "pres_dm",
     "pres_conv", "deph", "deph_qc", "deph_conv",
 ];
 
@@ -115,7 +117,7 @@ const OBS_STD: [&str; 13] = [
 fn std_sql_type(name: &str) -> SqlType {
     match name {
         "profile_timestamp" | "pres_conv" | "deph_conv" => SqlType::Integer,
-        "filename" => SqlType::Text,
+        "filename" | "direction" => SqlType::Text,
         // QC flags ("1", "A", ...) and data modes ("R"/"A"/"D") are text codes.
         n if n.ends_with("_qc") || n.ends_with("_dm") => SqlType::Text,
         _ => SqlType::Real, // profile_time, positions, temp/psal/pres/deph
