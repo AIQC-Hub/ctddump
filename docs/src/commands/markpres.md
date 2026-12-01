@@ -1,8 +1,9 @@
 # `markpres`
 
-Check the **pressure order** of per-file Parquet, and **mark the upcasts** of
-full down-and-up CTD casts so that [`droppres`](./droppres.md) can drop them
-later.
+Check the **pressure order** of per-file Parquet, **mark the upcasts** of
+full down-and-up CTD casts so that the merge keeps them apart, and **mark the
+records that hold two or more passes** in their stored order, for
+[`markpass`](./markpass.md).
 
 ```
 ctddump markpres [OPTIONS] <src> [dest]
@@ -31,8 +32,9 @@ ctddump markpres --order-report report/convert/checkpres/nrt_mo_gl \
   output/convert/mo/gl output/convert/marked/mo/gl
 ctddump concat convert output/convert/marked/mo/gl output/convert/nrt_mo_gl.parquet
 # ... dropqc, filter ...
-ctddump droppres --report report/clean/droppres/nrt_mo_gl \
-  output/clean/filter/nrt_mo_gl.parquet output/clean/droppres/nrt_mo_gl.parquet
+ctddump markpass --pass-report report/clean/markpass/nrt_mo_gl \
+  --report report/clean/markpass/nrt_mo_gl.casts \
+  output/clean/filter/nrt_mo_gl.parquet output/clean/markpass/nrt_mo_gl.parquet
 # ... dropna, markdup, dedup ...
 ```
 
@@ -41,11 +43,12 @@ ctddump droppres --report report/clean/droppres/nrt_mo_gl \
 A full CTD cast goes down to depth and comes back up to the surface. Sorting
 both passes by pressure would interleave them: every pressure would hold one
 value from the way down and one from the way up, and any test that compares
-neighbouring levels would compare the two passes. So the downcast (the standard
-CTD profile) is kept and the upcast dropped. `markpres` finds the casts and
-marks every level of the upcast; the merge sorts the marked levels with the
-rest; `droppres` drops them after the QC and region filters, so its counts are
-those of the data that is kept.
+neighbouring levels would compare the two passes. So the two passes are kept
+apart. `markpres` finds the casts and marks every level of the upcast
+(`src_pass = up`); the merge keeps the marked levels apart, as a profile of
+their own; `markpass` marks it `up` after the QC and region filters (or drops
+it, with `--upcast drop`, as 0.38 to 0.40 did), so its counts are those of the
+data that is kept.
 
 The check reads each source **record** (one `profile_no` of one file) in its
 stored order, using only levels with a pressure. Let `k` be its deepest level.
@@ -65,28 +68,54 @@ heave, from counting as a cast just because its span is small:
   upcast records are marked whole (`dropped`); the downcast records are kept
   (`kept_down`).
 - **Upcast records only**: kept and sorted, since they are the only copy, and
-  counted (`kept_up_only`).
+  counted (`kept_up_only`); the profile is an upcast.
+- **A cast split by the direction marks**: a group the pressures leave alone
+  (none of its records is a full cast, a downcast and an upcast) that holds a
+  record marked `D` and a record marked `A`, as when the upcast was sorted by
+  depth at the source. The `A` records are the upcast (`mark_up`), the `D`
+  records the downcast (`mark_down`). Not split when either part would be left
+  without the temperature or salinity the other has, nor with
+  `--no-direction-split`.
 - **A cast whose upcast holds the only temperature or salinity**: a full cast
   in one record or split over records, where temperature, or salinity, has
   valid values in the levels to drop and none in the levels kept. Dropping the
   upcast would leave the profile without that variable, and
   [`dropna`](./dropna.md) would then drop the whole profile, so the cast is
   kept whole and sorted, both passes together, and counted (`kept_whole`).
-  Only levels with a pressure count, since the merge drops the others.
+  Only levels with a pressure count, since the merge drops the others. The
+  same goes, when the upcast is kept apart, for an upcast that would have none
+  of a variable the downcast has (`src_pass = whole`): `markpass` marks such
+  casts `mixed`.
 - **Everything else** is sorted as before (`sorted`): records stored bottom up,
   small steps back from ship heave, a single stray level, and short records
   whose deepest level has too few levels on either side to tell.
 
-An upcast level is dropped whole, every variable with its QC flags and data
-mode; the downcast and the profile's time and position are untouched.
+An upcast keeps every variable with its QC flags and data mode, and the
+profile's time and position; dropped (with `markpass --upcast drop`), it goes
+whole.
 
-### Direction marks are reported, not used
+### Two or more passes in the stored order
+
+The same stored order shows a record that holds more than a downcast and an
+upcast: two downcasts one after the other (DBFP:2910, down to 1,706 dbar, back
+to the surface, down to 1,843 dbar), an upcast then a downcast, or a yo-yo.
+The pressures are cut at every turn where they go back by at least
+`max(R × range, D)` (`--min-upcast-rise`, `--min-upcast-dbar`), and a stretch
+between turns is a **pass** when it has at least `--min-upcast-levels` levels.
+A record with two or more passes, other than a downcast followed by an upcast,
+is marked `src_pass = mixed` on every row and not separated: `markpass` marks
+its profile `mixed` by `stored`. A short reversal (heave, a stray surface
+level, the one or two levels of a jump back) separates passes but is not one,
+so it marks nothing. The records are listed in `<prefix>.passes.tsv`.
+
+### Direction marks: the producer's claim
 
 Some files say themselves which way each record was taken: the per-record
 `DIRECTION` variable, read by `convert` into the
 [`direction`](../output-schema.md#direction) column (`A` ascending, `D`
 descending, `U` unknown, `""` none). The decision above uses the stored
-pressures only, whatever the mark says. The mark is carried into the marked copy
+pressures, and the mark only where the pressures cannot tell the passes apart
+(a cast split by the direction marks). The mark is carried into the marked copy
 (`src_direction`) and written beside the pressures in both reports, so the
 two can be compared: the Mediterranean global product, for one, stores each
 split cast as a `D` downcast record and an `A` upcast record, but also marks
@@ -114,22 +143,24 @@ mind when reading it:
 - **The mark is the producer's claim.** In the Copernicus products seen so
   far, `D` records are almost always stored going down, but many `A`
   records are too: some platforms mark single downcasts `A`. This is why
-  ctddump leaves the decision to the pressures. The summary pages show the
+  ctddump lets the pressures decide, and the marks only split a group that
+  holds both a `D` and an `A` record. The summary pages show the
   counts per product and per platform (see
   [`report summary`](./report.md) and `report upcast`).
 
 ### The marked copy
 
-Each file is copied with five extra columns, which `concat convert` carries
-through the merge and `droppres` removes:
+Each file is copied with six extra columns, which `concat convert` carries
+through the merge and `markpass` removes:
 
 | Column | Type | Meaning |
 |--------|------|---------|
 | `src_profile_no` | `u32` | the record's `profile_no` in the source file |
 | `src_observation_no` | `u32` | the level's `observation_no` in the source file: its stored order |
 | `src_direction` | `String` | the record's direction mark (its `direction`): `A`, `D`, `U`, or `""` when the file has none |
-| `upcast_outcome` | `String` | the record's outcome: `trimmed`, `dropped`, `kept_down`, `kept_up_only`, `kept_whole` or `sorted` |
-| `is_upcast` | `bool` | `true` for a level to drop |
+| `src_pass` | `String` | the row's pass: `down`, `up` (the merge keeps these rows apart, as a profile of their own), `mixed` (two or more passes in the record) or `whole` (a full cast kept whole) |
+| `upcast_outcome` | `String` | the record's outcome: `trimmed`, `dropped`, `kept_down`, `kept_up_only`, `kept_whole`, `mark_up`, `mark_down` or `sorted` (`trimmed` and `dropped` name what `markpass --upcast drop` does) |
+| `is_upcast` | `bool` | `true` for a level of a separated upcast |
 
 The merge renumbers `profile_no` and `observation_no`, but the two `src_`
 columns keep the source values, so the stored order of any record can be
@@ -142,7 +173,8 @@ rebuilt from the merged or cleaned file (sort by `filename`, `src_profile_no`,
 |--------|---------|---------|
 | `--pattern <GLOB>` | `*.parquet` | Filename glob used when `<src>` is a directory |
 | `-t, --threads <N>` | all cores | Number of files processed in parallel; the outputs are the same for any value |
-| `--upcast drop\|keep` | `drop` | `drop` marks the upcasts; `keep` marks nothing, so both passes are kept and sorted together, as in ctddump 0.37.2 |
+| `--upcast drop\|keep` | `drop` | `drop` finds the full casts and marks their upcasts (what happens to them is `markpass`'s `--upcast`); `keep` finds none, so both passes are kept and sorted together, as in ctddump 0.37.2, and only marked |
+| `--no-direction-split` | off | Do not split a group of `D` and `A` records by the marks |
 | `--min-upcast-levels <N>` | `5` | Fewest levels a pass needs to count as a downcast or an upcast |
 | `--min-upcast-rise <FRACTION>` | `0.5` | Smallest rise of an upcast (and descent of a downcast), as a fraction of the record's pressure range |
 | `--min-upcast-dbar <DBAR>` | `5` | Smallest rise of an upcast (and descent of a downcast), in dbar |
@@ -202,20 +234,20 @@ Three tab-separated files, named after the prefix:
 
 ## The upcast report
 
-Five tab-separated files, named after the prefix, over whole files (before any
-region or QC filter; [`droppres`](./droppres.md) counts the casts that are kept):
+Six tab-separated files, named after the prefix, over whole files (before any
+region or QC filter; [`markpass`](./markpass.md) counts the casts that are kept):
 
 | File | Content |
 |------|---------|
-| `<prefix>.summary.tsv` | One row: the settings (`upcast`, `min_upcast_levels`, `min_upcast_rise`, `min_upcast_dbar`), then casts in one record, casts split over records, groups with upcast records only, casts kept whole, upcast records and levels marked, platforms and files. |
-| `<prefix>.profiles.tsv` | One row per cast: `filename`, `platform_code`, `profile_no` (every record of the cast, comma-separated), `profile_no_dropped`, `profile_timestamp`, `longitude`, `latitude`, `case` (`one_record`, `split_records`, `up_only` or `kept_whole`), `n_kept`, `n_dropped`, `pres_min_kept`, `pres_max_kept`, `pres_deepest`, and the upcast record's `rise_dbar` and `rise_share` (the trimmed record of a full cast, or the up record that rises most). |
+| `<prefix>.summary.tsv` | One row: the settings (`upcast`, `min_upcast_levels`, `min_upcast_rise`, `min_upcast_dbar`), then casts in one record, casts split over records, groups with upcast records only, casts kept whole, upcast records and levels marked, platforms and files, and casts split by the direction marks (`n_split_by_mark`). |
+| `<prefix>.profiles.tsv` | One row per cast: `filename`, `platform_code`, `profile_no` (every record of the cast, comma-separated), `profile_no_dropped`, `profile_timestamp`, `longitude`, `latitude`, `case` (`one_record`, `split_records`, `up_only`, `kept_whole` or `split_by_mark`), `n_kept`, `n_dropped`, `pres_min_kept`, `pres_max_kept`, `pres_deepest`, and the upcast record's `rise_dbar` and `rise_share` (the trimmed record of a full cast, or the up record that rises most). |
 | `<prefix>.platforms.tsv` | The same counts by platform, with the first and last date. |
 | `<prefix>.measures.tsv` | One row per record the check looked at, including those it left alone: every record of a group in which some record has levels after its deepest (no other group can be handled, at any setting). A marked record outside those groups, such as a plain downcast marked `A`, is not listed here; `<prefix>.direction.tsv` counts every record. Columns: `filename`, `platform_code`, `profile_no`, `profile_timestamp`, `longitude`, `latitude`, `n_obs` (stored rows), `n_pres` (levels with a pressure), `pres_first`, `pres_last`, `pres_min`, `pres_max`, `deepest_index` (0-based, into the levels with a pressure), `n_after`, `descent_dbar`, `descent_share`, `rise_dbar`, `rise_share`, `class` (`full`, `down`, `up` or `neither`), `outcome`, `direction` (the record's mark: `A`, `D`, `U`, or empty), then `pres_min_before` and `pres_min_after` (the shallowest level before and after the deepest, empty when there is none) and `n_rows_after` (stored rows after the deepest, the rows a trim marks), and `n_temp_down`, `n_temp_up`, `n_psal_down`, `n_psal_up` (levels with a pressure and a valid temperature or salinity, down to and including the deepest level, and after it). With these, the thresholds can be set in the gaps of the distributions, and `upcast-recount` can decide the records again at other settings. |
-
+| `<prefix>.passes.tsv` | The records whose stored order holds two or more passes: `filename`, `platform_code`, `profile_no`, `profile_timestamp`, `longitude`, `latitude`, `n_pres`, `pres_min`, `pres_max`, `passes` (in stored order, e.g. `down,down`), `outcome`, `direction`. Written by `markpres` only. |
 | `<prefix>.direction.tsv` | Every record (not only the measured ones), counted by `platform_code`, `direction` (the mark; empty for none), `stored` and `class`, one row per combination that occurs, with `n_records`. `stored` is the record's order by its first and last pressure: `down` when the last is deeper, `up` when it is shallower, `flat` when they are equal, `no_pres` without a pressure. `class` is as in the measures (`full`, `down`, `up`, `neither`), or `no_pres`. A record marked `A` but stored `down`, or marked `D` but stored `up`, is one where the mark and the pressures disagree. Written by `markpres` only (`upcast-recount` sees only the measured records). |
 
 Levels count stored rows, including rows without a pressure; the merge drops
-those by default, so `droppres` may count a few levels fewer for the same cast.
+those by default, so `markpass` may count a few levels fewer for the same cast.
 
 The output directories are created if needed. One-line summaries are printed to
 standard error. Finding problems is not an error: the exit status is `0`. When

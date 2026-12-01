@@ -257,8 +257,8 @@ fn markpres_carries_and_reports_the_marks() {
     };
     assert_eq!(strs("src_direction"), strs("direction"));
 
-    // The merge joins 5048 and 5049 into one profile that still says what each
-    // record was marked.
+    // The merge keeps 5048 and 5049 apart (the upcast markpres separated is a
+    // profile of its own), and each row still says what its record was marked.
     let m = read(&merged);
     let joined = m
         .clone()
@@ -279,7 +279,8 @@ fn markpres_carries_and_reports_the_marks() {
         })
         .collect();
     assert_eq!(rows, [(5048, "D".to_string(), 396), (5049, "A".to_string(), 847)]);
-    assert_eq!(m.column("profile_no").unwrap().u32().unwrap().n_unique().unwrap(), 3, "FGTO profiles");
+    // Three casts and the NONE downcast; the two upcasts are profiles of their own.
+    assert_eq!(m.column("profile_no").unwrap().u32().unwrap().n_unique().unwrap(), 5, "FGTO profiles");
 
     // The pressures decided, as in 0.38: the A upcast record is dropped, the
     // A-marked downcast is kept whole, the D full cast is trimmed.

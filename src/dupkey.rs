@@ -4,9 +4,22 @@
 //! from `profile_timestamp` (formatted with a strftime string — the date only by
 //! default) and `longitude`/`latitude` (rounded to a configurable number of
 //! decimals). `platform_code` is deliberately **not** part of the key, so
-//! duplicates are detected across platforms.
+//! duplicates are detected across platforms. When the file carries `markpass`'s
+//! `cast_pass`, whether a profile is `up` is part of the key too.
 
 use std::error::Error;
+
+use polars::prelude::{col, lit, Expr, Schema};
+
+/// A Boolean `_up` column: the profile is marked `up` (`false` without the
+/// `cast_pass` column).
+pub fn up_expr(schema: &Schema) -> Expr {
+    if schema.contains(crate::passes::COL_CAST_PASS) {
+        col(crate::passes::COL_CAST_PASS).eq(lit(crate::passes::PASS_UP)).fill_null(false).alias("_up")
+    } else {
+        lit(false).alias("_up")
+    }
+}
 
 use chrono::DateTime;
 
@@ -65,6 +78,17 @@ impl KeyOpts {
         let dt = DateTime::from_timestamp_millis(ts)?;
         let time = dt.naive_utc().format(&self.time_format).to_string();
         Some((time, self.round(lon), self.round(lat)))
+    }
+
+    /// [`KeyOpts::key`] for a profile marked `up` or not by `markpass`: an `up`
+    /// profile's time part gets a suffix, so a downcast and its own upcast
+    /// (same platform, time and position) are never duplicates of each other.
+    pub fn key_pass(&self, ts_ms: Option<i64>, lon: f64, lat: f64, up: bool) -> Option<DupKey> {
+        let mut k = self.key(ts_ms, lon, lat)?;
+        if up {
+            k.0.push_str("\u{1}up");
+        }
+        Some(k)
     }
 
     /// Scale by `10^decimals`, apply the rounding mode, and return the integer.

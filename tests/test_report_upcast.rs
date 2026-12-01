@@ -1,5 +1,5 @@
 //! The upcast reports end to end: markpres, concat convert and droppres on
-//! synthetic casts, then the "Drop upcasts" stage of `report summary` and the
+//! synthetic casts, then the "Mark passes" stage of `report summary` and the
 //! cross-product page of `report upcast`.
 
 mod upcast_fixtures;
@@ -68,8 +68,8 @@ fn summary_page_breaks_full_casts_down_by_case() {
         "-o", dest.to_str().unwrap(),
     ]);
     let md = fs::read_to_string(&dest).unwrap();
-    assert!(md.contains("## Drop upcasts"), "{md}");
-    assert!(md.find("## Drop upcasts").unwrap() > md.find("# Cleaning").unwrap(), "{md}");
+    assert!(md.contains("## Mark passes"), "{md}");
+    assert!(md.find("## Mark passes").unwrap() > md.find("# Cleaning").unwrap(), "{md}");
     assert!(md.contains("**By case**"), "{md}");
     // Two split casts: 4 records, 2 dropped; kept 396 + 100, dropped 847 + 120.
     assert!(md.contains("| Split over records | 2 | 4 | 2 | 496 | 967 |"), "{md}");

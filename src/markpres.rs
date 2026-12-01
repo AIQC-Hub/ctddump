@@ -40,7 +40,7 @@ use polars::prelude::*;
 
 use crate::concat::collect_parquet_files;
 use crate::convert::common;
-use crate::upcast::{self, Found, Outcome, UpcastConfig};
+use crate::upcast::{self, Found, UpcastConfig};
 
 /// Options for [`run`].
 #[derive(Debug, Clone)]
@@ -337,11 +337,13 @@ pub fn run(src: &Path, dest: Option<&Path>, opts: &Opts) -> Result<Option<Totals
     );
     if opts.upcast.mode == upcast::UpcastMode::Drop {
         let levels: u64 = found.casts.iter().map(|c| c.n_dropped).sum();
-        eprintln!("Upcasts: {} cast(s) marked, {} level(s) to drop.", found.casts.len(), levels);
+        eprintln!("Upcasts: {} cast(s) marked, {} level(s) in their upcasts.", found.casts.len(), levels);
     }
+    eprintln!("Passes: {} record(s) hold two or more passes in their stored order.", found.passes.len());
     if let Some(prefix) = &opts.upcast_report {
         upcast::write_reports(prefix, Some(&opts.upcast), &mut found, true)?;
         upcast::write_directions(prefix, &found.directions)?;
+        upcast::write_passes(prefix, &mut found.passes)?;
     }
     Ok(Some(totals))
 }
@@ -579,24 +581,26 @@ fn process_file(path: &Path, dest: Option<&Path>, opts: &Opts) -> Result<FileRes
 }
 
 /// The mark columns for rows `off..off + n`: the four of
-/// [`upcast::MARK_COLUMNS`], with `src_direction` after the source numbers.
+/// [`upcast::MARK_COLUMNS`], with `src_direction` and `src_pass` after the
+/// source numbers.
 fn mark_series(
     src_pn: &[u32],
     src_obs: &[Option<u32>],
     src_dir: &[String],
-    outcome: &[Outcome],
-    is_upcast: &[bool],
+    marks: &upcast::Marks,
     off: usize,
     n: usize,
 ) -> Vec<Series> {
     let r = off..off + n;
-    let oc: Vec<&str> = outcome[r.clone()].iter().map(|o| o.as_str()).collect();
+    let oc: Vec<&str> = marks.outcome[r.clone()].iter().map(|o| o.as_str()).collect();
+    let pass: Vec<&str> = marks.pass[r.clone()].iter().map(|p| p.as_str()).collect();
     vec![
         Series::new(upcast::COL_SRC_PROFILE_NO.into(), &src_pn[r.clone()]),
         Series::new(upcast::COL_SRC_OBSERVATION_NO.into(), &src_obs[r.clone()]),
         Series::new(upcast::COL_SRC_DIRECTION.into(), &src_dir[r.clone()]),
+        Series::new(upcast::COL_SRC_PASS.into(), pass),
         Series::new(upcast::COL_OUTCOME.into(), oc),
-        Series::new(upcast::COL_IS_UPCAST.into(), &is_upcast[r]),
+        Series::new(upcast::COL_IS_UPCAST.into(), &marks.is_upcast[r]),
     ]
 }
 
@@ -608,7 +612,7 @@ fn mark_file(path: &Path, dest: Option<&Path>, cfg: &UpcastConfig) -> Result<Fou
     };
     let empty = scan()?.slice(0, 0).collect()?;
     let schema = empty.schema();
-    if let Some(c) = upcast::MARK_COLUMNS.iter().chain(&[upcast::COL_SRC_DIRECTION]).find(|c| schema.contains(c)) {
+    if let Some(c) = upcast::MARK_COLUMNS.iter().chain(&[upcast::COL_SRC_DIRECTION, upcast::COL_SRC_PASS]).find(|c| schema.contains(c)) {
         return Err(format!("already has the `{c}` column: it was marked before").into());
     }
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
@@ -665,7 +669,7 @@ fn mark_file(path: &Path, dest: Option<&Path>, cfg: &UpcastConfig) -> Result<Fou
     if let Some(dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     }
-    let empty = empty.hstack(&mark_series(&src_pn, &src_obs, &src_dir, &marks.outcome, &marks.is_upcast, 0, 0))?;
+    let empty = empty.hstack(&mark_series(&src_pn, &src_obs, &src_dir, &marks, 0, 0))?;
     let out = std::fs::File::create(dest).map_err(|e| format!("Cannot create {}: {}", dest.display(), e))?;
     let mut writer = ParquetWriter::new(out).set_parallel(false).batched(&empty.schema())?;
     let step = common::chunk_rows();
@@ -676,7 +680,7 @@ fn mark_file(path: &Path, dest: Option<&Path>, cfg: &UpcastConfig) -> Result<Fou
         if df.height() != count {
             return Err(format!("read {} rows at row {}, expected {}", df.height(), offset, count).into());
         }
-        let mut df = df.hstack(&mark_series(&src_pn, &src_obs, &src_dir, &marks.outcome, &marks.is_upcast, offset, count))?;
+        let mut df = df.hstack(&mark_series(&src_pn, &src_obs, &src_dir, &marks, offset, count))?;
         // The read window may come in several chunks, the marks in one.
         df.align_chunks();
         writer.write_batch(&df)?;

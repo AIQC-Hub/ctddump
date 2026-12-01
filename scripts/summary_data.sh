@@ -168,6 +168,8 @@ has_any_report() {  # <stem>
     "$REPORT/convert/upcast/$s.summary.tsv" \
     "$REPORT/clean/dropqc/$s.parquet.tsv" \
     "$REPORT/clean/filter/$s.parquet.tsv" \
+    "$REPORT/clean/markpass/$s.parquet.tsv" \
+    "$REPORT/clean/markpass/$s.summary.tsv" \
     "$REPORT/clean/droppres/$s.parquet.tsv" \
     "$REPORT/clean/droppres/$s.summary.tsv" \
     "$REPORT/clean/dropna/$s.parquet.tsv" \
@@ -196,8 +198,9 @@ do_summary() {  # <stem>
 
 # ---- Cross-product pages -------------------------------------------------
 # One page on the full down-and-up casts of every selected product that has
-# upcast reports: the casts droppres dropped from the cleaned data
-# ($REPORT/clean/droppres/), and from markpres ($REPORT/convert/upcast/) the
+# upcast reports: the casts markpass counted in the cleaned data
+# ($REPORT/clean/markpass/<stem>.casts.*.tsv, or clean/droppres/ from 0.38 to
+# 0.40), and from markpres ($REPORT/convert/upcast/) the
 # settings, the sweep and the casts to check (check.tsv) when present. Skipped when no product has them. When the
 # settings sweep exists (convert_data.sh sweep), a second page plots the records
 # whose outcome changes with the setting, reading their pressures from the
@@ -215,14 +218,15 @@ do_upcast_page() {  # <region...>
   local r s
   for r in "$@"; do
     for s in $(stems_for "$r"); do
-      [[ -f "$REPORT/clean/droppres/$s.summary.tsv" || -f "$REPORT/convert/upcast/$s.summary.tsv" ]] \
+      [[ -f "$REPORT/clean/markpass/$s.casts.summary.tsv" || -f "$REPORT/clean/droppres/$s.summary.tsv" \
+        || -f "$REPORT/convert/upcast/$s.summary.tsv" ]] \
         && args+=("$s=$(title_for "$s")")
     done
   done
   if [[ ${#args[@]} -eq 0 ]]; then log "skip upcast page (no upcast reports)"; return 0; fi
   mkdir -p "$DEST"; log "upcast page -> $DEST/upcast.$EXT"
   ctddump report upcast --report-dir "$REPORT" --format "$FORMAT" \
-    --title "Full casts: downcasts kept, upcasts dropped" -o "$DEST/upcast.$EXT" "${args[@]}"
+    --title "Full casts: downcasts and upcasts" -o "$DEST/upcast.$EXT" "${args[@]}"
 
   [[ -d "$REPORT/convert/upcast/sweep" ]] || return 0
   local -a pargs=()

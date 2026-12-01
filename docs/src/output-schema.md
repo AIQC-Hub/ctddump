@@ -20,6 +20,14 @@ from different sources can be merged directly.
 | `temp_dm`, `psal_dm`, `pres_dm` | `String` | data mode: `R`, `A`, or `D`; `""` when unknown (see below) |
 | `pres_conv`, `deph_conv` | `i8` | `1` = value derived by conversion |
 
+From [`markpass`](./commands/markpass.md) on (the cleaned and de-duplicated
+files), two more columns follow `direction`:
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `cast_pass` | `String` | the profile's pass: `down`, `up`, or `mixed` (two or more passes of a cast in one profile); the same on every row of a profile (see [Passes](#passes)) |
+| `mixed_by` | `String` | for `mixed`, the tests that found it: `stored`, `repeat`, `zigzag`, joined by `+`; `""` otherwise |
+
 Pressure and depth are converted to each other with the TEOS-10 (`gsw`)
 routines when only one is present, and the `*_conv` columns flag which values
 were derived rather than measured.
@@ -50,14 +58,17 @@ Details of the default `concat convert`:
 - `profile_no` is assigned per distinct `(platform_code, profile_timestamp,
   longitude, latitude)`. Two profiles from different files that share all four
   become one profile, and the pressure sort interleaves their observations.
-  `filename` still tells them apart.
+  `filename` still tells them apart. On files marked by `markpres`, whether a
+  row belongs to an upcast `markpres` separated is part of the key too: the
+  upcast is a profile of its own, numbered right after its downcast.
 - All other columns move with their row; nothing is interpolated or averaged.
 
 The pipeline scripts and the regional workflows merge with the default, so
 their merged Parquet files, and everything cleaned, de-duplicated, or
-summarised from them, are sorted by pressure. Full down-and-up casts keep only
-their downcast: [`markpres`](./commands/markpres.md) marks the upcast before the
-merge, and [`droppres`](./commands/droppres.md) drops it during cleaning. Pass
+summarised from them, are sorted by pressure. A full down-and-up cast becomes
+two profiles: [`markpres`](./commands/markpres.md) marks the upcast before the
+merge, the merge keeps it apart, and [`markpass`](./commands/markpass.md) marks
+it `up` (or drops it, with `--upcast drop`). Pass
 `--no-pres-sort` to keep the acquisition order instead (see
 [`concat`](./commands/concat.md)). To find the profiles whose source order is
 not increasing in pressure, run [`markpres`](./commands/markpres.md) with
@@ -65,17 +76,18 @@ not increasing in pressure, run [`markpres`](./commands/markpres.md) with
 
 ### The upcast mark columns
 
-Between `markpres` and `droppres`, every row carries five more columns. They
-are removed by `droppres`, so the cleaned and de-duplicated files have the
-schema above.
+Between `markpres` and `markpass`, every row carries six more columns. They
+are removed by `markpass`, so the cleaned and de-duplicated files have the
+schema above, with `cast_pass` and `mixed_by`.
 
 | Column | Type | Meaning |
 |--------|------|---------|
 | `src_profile_no` | `u32` | the record's `profile_no` in the source file |
 | `src_observation_no` | `u32` | the level's `observation_no` in the source file: its stored order, which survives the merge's sort |
 | `src_direction` | `String` | the record's direction mark, as in `direction` |
-| `upcast_outcome` | `String` | the record's outcome: `trimmed`, `dropped`, `kept_down`, `kept_up_only`, `kept_whole` or `sorted` |
-| `is_upcast` | `bool` | `true` for a level `droppres` drops |
+| `src_pass` | `String` | the pass the row belongs to, from the stored order: `down`, `up` (an upcast `markpres` separated: the merge keeps these rows apart), `mixed` (the record holds two or more passes) or `whole` (a full cast kept whole) |
+| `upcast_outcome` | `String` | the record's outcome: `trimmed`, `dropped`, `kept_down`, `kept_up_only`, `kept_whole`, `mark_up`, `mark_down` or `sorted` |
+| `is_upcast` | `bool` | `true` for a level of a separated upcast, which `markpass --upcast drop` drops |
 
 ## Direction
 
@@ -95,16 +107,34 @@ NRT files and the Arctic global NRT files carry it; the Baltic and Arctic
 regional NRT files and the CORA files do not. The `generic` format reads a
 variable named `DIRECTION` too, or the one `[variables] direction` names.
 
-ctddump copies the mark and never uses it to decide anything: which pass of a
-full cast is kept is decided from the stored pressures (see
-[`markpres`](./commands/markpres.md)), which the mark does not always agree
-with. Treat it as the producer's claim: in the Copernicus products, `D` is
+The stored pressures decide which records form a full cast's upcast (see
+[`markpres`](./commands/markpres.md)); the mark, which does not always agree
+with them, decides only where they cannot: a group of `D` and `A` records of
+one time and position that the pressures do not tell apart (an upcast already
+sorted by depth at the source) is split, its `A` records forming the upcast
+(`markpres --no-direction-split` turns this off). Treat it as the producer's claim: in the Copernicus products, `D` is
 almost always right, but some platforms mark plain downcasts `A`. `markpres`
 counts how often each mark agrees with the pressures, and the summary pages
 show it (see
 [Reading the direction report](./commands/markpres.md#reading-the-direction-report)). The merge joins records of one time and position into one profile, and
 `direction` stays with each row, so a joined profile can hold rows of different
-marks (a downcast `D` and an upcast `A`).
+marks.
+
+## Passes
+
+[`markpass`](./commands/markpass.md) gives every profile a `cast_pass`:
+
+| Value | Meaning |
+|-------|---------|
+| `down` | a downcast, or a profile with no sign of a second pass |
+| `up` | an upcast: the upcast of a full cast that `markpres` separated, or records stored bottom up with no downcast |
+| `mixed` | two or more passes of a cast in one profile, which sorting by pressure cannot make right; kept whole and only marked |
+
+`mixed_by` says which tests found a mixed profile: `stored` (the stored order
+of a source record goes down and up more than once), `repeat` (many levels
+repeat a pressure with a different temperature) and `zigzag` (the sorted levels
+alternate between two smooth passes). A downcast and its upcast share platform,
+time and position, so identify a profile by `(platform_code, profile_no)`.
 
 ## Data mode
 

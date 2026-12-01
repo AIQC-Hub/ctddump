@@ -11,12 +11,13 @@ pub mod convert;
 pub mod dedup;
 pub mod dropna;
 pub mod dropqc;
-pub mod droppres;
 pub mod dupkey;
 pub mod filter;
 pub mod header;
 pub mod markdup;
+pub mod markpass;
 pub mod markpres;
+pub mod passes;
 pub mod report;
 pub mod sqlite;
 pub mod upcast;
@@ -44,7 +45,7 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
         Commands::Header { format } => dispatch_header(format),
         Commands::Markpres {
             pattern, min_drop, pres_qc, threads, upcast, min_upcast_levels, min_upcast_rise, min_upcast_dbar,
-            order_report, upcast_report, src, dest,
+            no_direction_split, order_report, upcast_report, src, dest,
         } => {
             check_upcast_settings(min_upcast_rise, min_upcast_dbar)?;
             let opts = markpres::Opts {
@@ -57,6 +58,7 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
                     min_levels: min_upcast_levels,
                     min_rise: min_upcast_rise,
                     min_dbar: min_upcast_dbar,
+                    direction_split: !no_direction_split,
                 },
                 order_report,
                 upcast_report,
@@ -64,8 +66,26 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
             markpres::run(&src, dest.as_deref(), &opts)?;
             Ok(Config { module: "markpres".to_string(), target: "parquet".to_string(), args: vec![] })
         }
-        Commands::Droppres { report, src, dest } => {
-            droppres::run(&src, &dest, report.as_deref())?;
+        Commands::Markpass { upcast, tests, report, pass_report, src, dest } => {
+            let opts = markpass::Opts {
+                upcast,
+                repeat: tests.repeat(),
+                zigzag: tests.zigzag(),
+                report,
+                pass_report,
+            };
+            markpass::run(&src, &dest, &opts)?;
+            Ok(Config { module: "markpass".to_string(), target: "parquet".to_string(), args: vec![] })
+        }
+        Commands::Droppres { tests, report, pass_report, src, dest } => {
+            let opts = markpass::Opts {
+                upcast: markpass::UpcastAction::Drop,
+                repeat: tests.repeat(),
+                zigzag: tests.zigzag(),
+                report,
+                pass_report,
+            };
+            markpass::run(&src, &dest, &opts)?;
             Ok(Config { module: "droppres".to_string(), target: "parquet".to_string(), args: vec![] })
         }
         Commands::UpcastRecount { measures, prefix, min_upcast_levels, min_upcast_rise, min_upcast_dbar } => {
@@ -75,6 +95,9 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
                 min_levels: min_upcast_levels,
                 min_rise: min_upcast_rise,
                 min_dbar: min_upcast_dbar,
+                // The measures TSV holds only the groups with levels after a
+                // record's deepest, so the split by marks cannot be redone.
+                direction_split: false,
             };
             let mut found = upcast::recount(&measures, &cfg)?;
             let dropped: u64 = found.casts.iter().map(|c| c.n_dropped).sum();

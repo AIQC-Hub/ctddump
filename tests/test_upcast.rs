@@ -204,7 +204,10 @@ fn test_upcast_keep_marks_nothing() {
     let plain = dir.path().join("plain.parquet");
     run_pipeline(&src, &out, &["--upcast", "keep"], &["--threads", "1"], None);
     run_concat(&src, &plain, &["--threads", "1"]);
-    assert!(read(&out).equals_missing(&read(&plain)));
+    // The data of 0.37.2, with the profile marks beside it.
+    let df = read(&out);
+    assert!(df.column("cast_pass").is_ok() && df.column("mixed_by").is_ok());
+    assert!(df.drop_many(["cast_pass", "mixed_by"]).equals_missing(&read(&plain)));
 }
 
 #[test]
@@ -441,4 +444,48 @@ fn test_split_cast_with_salinity_only_in_the_up_record_is_kept_whole() {
     run_pipeline(&src2, &out2, &[], &["--threads", "1"], Some(&drop2));
     assert_eq!(read(&out2).height(), 80);
     assert_eq!(only_case(&drop2), "split_records");
+}
+
+/// `(cast_pass, mixed_by, rows)` of the one profile of `df` (panics on more).
+fn one_mark(df: &DataFrame) -> (String, String, usize) {
+    let s = |c: &str| {
+        let v: Vec<String> =
+            df.column(c).unwrap().str().unwrap().into_no_null_iter().map(String::from).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        assert_eq!(v.len(), 1, "{c}: {v:?}");
+        v[0].clone()
+    };
+    assert_eq!(df.column("profile_no").unwrap().n_unique().unwrap(), 1, "one profile");
+    (s("cast_pass"), s("mixed_by"), df.height())
+}
+
+/// markpass keeps a separated upcast as its own profile only when both parts
+/// keep the variables they have: an upcast without salinity would be dropped
+/// by dropna, so the cast stays whole and is marked mixed (`stored`). In drop
+/// mode the upcast is dropped as before and the downcast is a plain `down`.
+/// A cast 0.38 kept whole (salinity only in the upcast) is `mixed` either way.
+#[test]
+fn test_markpass_keeps_a_cast_whole_when_a_part_would_lose_a_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pres = ramp(2.0, 200.0, 50);
+    pres.extend(ramp(195.0, 5.0, 40));
+    let run = |name: &str, psal: Vec<Option<f32>>, mode: &str| -> DataFrame {
+        let src = dir.path().join(format!("src-{name}"));
+        write_salt(&src, &[(1, pres.clone(), psal)]);
+        let marked = dir.path().join(format!("marked-{name}"));
+        let merged = dir.path().join(format!("merged-{name}.parquet"));
+        let out = dir.path().join(format!("out-{name}-{mode}.parquet"));
+        if !merged.exists() {
+            run_markpres(&src, Some(&marked), &["--threads", "1"]);
+            run_concat(&marked, &merged, &["--threads", "1"]);
+        }
+        dispatch(&["markpass", "--upcast", mode, merged.to_str().unwrap(), out.to_str().unwrap()]);
+        read(&out)
+    };
+    // Salinity only in the downcast.
+    let down_only: Vec<Option<f32>> = (0..90).map(|i| if i < 50 { Some(35.0) } else { None }).collect();
+    assert_eq!(one_mark(&run("down", down_only.clone(), "keep")), ("mixed".into(), "stored".into(), 90));
+    assert_eq!(one_mark(&run("down", down_only, "drop")), ("down".into(), "".into(), 50));
+    // Salinity only in the upcast (0.38's kept_whole).
+    assert_eq!(one_mark(&run("up", psal_from(90, 50), "keep")), ("mixed".into(), "stored".into(), 90));
+    assert_eq!(one_mark(&run("up", psal_from(90, 50), "drop")), ("mixed".into(), "stored".into(), 90));
 }

@@ -18,10 +18,13 @@
 //!
 //! The Pressure-order section reads the `checkpres` summary and platforms TSVs
 //! (the source order of the per-file data, before the merge sorted it). The
-//! "Drop upcasts" cleaning stage reads the summary, profiles and platforms TSVs
-//! that `droppres --report` writes (the down-and-up casts whose upcast it
-//! dropped from the cleaned data), with the settings from the summary that
-//! `markpres --upcast-report` writes.
+//! "Mark passes" cleaning stage reads the cast reports that `markpass --report`
+//! writes (`<stem>.casts.*.tsv`: the down-and-up casts whose upcast markpres
+//! separated, kept as profiles of their own or dropped), with the settings from
+//! the summary that `markpres --upcast-report` writes, and the marks that
+//! `markpass --pass-report` writes (`<stem>.summary.tsv`, `.platforms.tsv`:
+//! profiles `down`, `up` or `mixed`). A report tree from 0.38 to 0.40, with
+//! `clean/droppres/` instead of `clean/markpass/`, is read too.
 //!
 //! The Direction marks section reads the `direction.tsv` that
 //! `markpres --upcast-report` writes: every source record counted by its
@@ -89,11 +92,13 @@ struct StemPaths {
     checkpres_platforms: PathBuf, // report/convert/checkpres/<stem>.platforms.tsv
     upcast_settings: PathBuf, // report/convert/upcast/<stem>.summary.tsv (markpres)
     direction: PathBuf,   // report/convert/upcast/<stem>.direction.tsv (markpres)
-    upcast: PathBuf,      // report/clean/droppres/<stem>.summary.tsv
-    upcast_platforms: PathBuf, // report/clean/droppres/<stem>.platforms.tsv
-    upcast_profiles: PathBuf, // report/clean/droppres/<stem>.profiles.tsv
+    upcast: PathBuf,      // report/clean/markpass/<stem>.casts.summary.tsv
+    upcast_platforms: PathBuf, // report/clean/markpass/<stem>.casts.platforms.tsv
+    upcast_profiles: PathBuf, // report/clean/markpass/<stem>.casts.profiles.tsv
+    passes: PathBuf,      // report/clean/markpass/<stem>.summary.tsv
+    passes_platforms: PathBuf, // report/clean/markpass/<stem>.platforms.tsv
     dropqc: PathBuf,      // report/clean/dropqc/<stem>.parquet.tsv
-    droppres: PathBuf,    // report/clean/droppres/<stem>.parquet.tsv
+    droppres: PathBuf,    // report/clean/markpass/<stem>.parquet.tsv
     dropna: PathBuf,      // report/clean/dropna/<stem>.parquet.tsv
     filter: PathBuf,      // report/clean/filter/<stem>.parquet.tsv
     markdup: PathBuf,     // report/dedup/markdup/<stem>.parquet.tsv
@@ -105,6 +110,11 @@ struct StemPaths {
 impl StemPaths {
     fn new(stem: &str, report_dir: &Path, out_dir: &Path) -> Self {
         let pq = |sub: &str| report_dir.join(sub).join(format!("{stem}.parquet.tsv"));
+        // The markpass stage (0.41 on), or droppres's (0.38 to 0.40), whose cast
+        // reports had no `.casts` infix.
+        let new = report_dir.join("clean/markpass");
+        let old = report_dir.join("clean/droppres");
+        let (stage, casts) = if !new.exists() && old.exists() { (old, "") } else { (new, "casts.") };
         StemPaths {
             yaml: report_dir.join("header").join(format!("{stem}.yaml.tsv")),
             convert: pq("convert"),
@@ -112,11 +122,13 @@ impl StemPaths {
             checkpres_platforms: report_dir.join("convert/checkpres").join(format!("{stem}.platforms.tsv")),
             upcast_settings: report_dir.join("convert/upcast").join(format!("{stem}.summary.tsv")),
             direction: report_dir.join("convert/upcast").join(format!("{stem}.direction.tsv")),
-            upcast: report_dir.join("clean/droppres").join(format!("{stem}.summary.tsv")),
-            upcast_platforms: report_dir.join("clean/droppres").join(format!("{stem}.platforms.tsv")),
-            upcast_profiles: report_dir.join("clean/droppres").join(format!("{stem}.profiles.tsv")),
+            upcast: stage.join(format!("{stem}.{casts}summary.tsv")),
+            upcast_platforms: stage.join(format!("{stem}.{casts}platforms.tsv")),
+            upcast_profiles: stage.join(format!("{stem}.{casts}profiles.tsv")),
+            passes: report_dir.join("clean/markpass").join(format!("{stem}.summary.tsv")),
+            passes_platforms: report_dir.join("clean/markpass").join(format!("{stem}.platforms.tsv")),
             dropqc: pq("clean/dropqc"),
-            droppres: pq("clean/droppres"),
+            droppres: stage.join(format!("{stem}.parquet.tsv")),
             dropna: pq("clean/dropna"),
             filter: pq("clean/filter"),
             markdup: pq("dedup/markdup"),
@@ -279,8 +291,8 @@ const DESC_FILES: &str = "Coverage of the core measurement variables and the two
 const DESC_CONVERT: &str = "Counts after converting the source NetCDF files to Parquet and merging \
     them into one file. The merge sorts each profile's observations by increasing pressure and drops \
     observations without a pressure value (a profile with no pressure at all is dropped with them). \
-    Full down-and-up casts are still whole here: their upcasts are marked before the merge and \
-    dropped during cleaning (see Drop upcasts). No other profile is dropped yet. These are the \"original\" numbers every later stage is compared \
+    The upcast of a full down-and-up cast, found in the stored order before the merge, is kept apart \
+    as a profile of its own (see Mark passes). No other profile is dropped yet. These are the \"original\" numbers every later stage is compared \
     against.";
 
 const DESC_PRES_ORDER: &str = "Checks, before the merge, that pressure increases along each profile \
@@ -297,32 +309,43 @@ const DESC_PRES_ORDER_PLATFORMS: &str = "The platforms with the most such profil
 /// The Pressure order section lists at most this many platforms.
 const PRES_ORDER_TOP: usize = 10;
 
-const DESC_UPCAST: &str = "Full CTD casts, a downcast to depth followed by an upcast back to the \
-    surface. They are found in each file's stored order before the merge sorts by pressure, which \
-    would interleave the two passes; this stage keeps the downcast and drops the upcast, every \
-    variable with its flags. It runs after the QC and region filters, so the counts are those of the \
-    data that is kept. A cast is found in one record (the levels after the deepest one form the upcast) or split \
-    over records of the same file, platform, time and position (the upcast records are dropped \
-    whole). Records with an upcast only are kept and sorted, since they are the only copy, and so is \
-    a whole cast whose temperature or salinity has valid values only in the upcast (dropping it would \
-    leave the profile without that variable, and `dropna` would drop it). A pass \
-    counts when it has at least the minimum number of levels and spans at least the minimum share of \
-    the record's pressure range and the minimum number of decibars; everything else is sorted as \
-    before.";
+const DESC_UPCAST: &str = "Every profile is marked as a downcast, an upcast, or mixed: two or more \
+    passes of a cast in one profile, which sorting by pressure cannot make right. Mixed profiles are \
+    kept whole and only marked (the `cast_pass` and `mixed_by` columns); nothing is repaired. Three \
+    tests find them: the stored order of a source record goes down and up more than once (stored); \
+    many levels repeat a pressure with a different temperature (repeated pressures); or the sorted \
+    levels alternate between two smooth passes (interleaved passes). Full CTD casts, a downcast to \
+    depth followed by an upcast back to the surface, are found in each file's stored order before \
+    the merge, which would interleave the two passes, and their upcast is kept apart as a profile of \
+    its own (or dropped, when the pipeline asks for it). A cast is found in one record (the levels \
+    after the deepest one form the upcast), split over records of the same file, platform, time and \
+    position, or, where the pressures cannot tell the passes apart, split by the records' direction \
+    marks (A for the upcast). A cast stays whole, and mixed, when one of its passes would be left \
+    without the temperature or salinity the other has (dropping all-NA profiles would drop it). A \
+    pass counts when it has at least the minimum number of levels and spans at least the minimum \
+    share of the record's pressure range and the minimum number of decibars. The stage runs after \
+    the QC and region filters, so the counts are those of the data that is kept.";
 
 const DESC_UPCAST_CASES: &str = "The casts by how they were found. \"Records\" counts the source \
-    records of these casts, \"Kept\" and \"Dropped\" their levels. An upcast-only group, and a cast kept \
-    whole, drop nothing.";
+    records of these casts, \"Upcast records\" those that form the upcast on their own, and the levels \
+    are split between the downcast and the upcast. An upcast-only group, and a cast kept whole, have \
+    no separate upcast.";
 
-const DESC_UPCAST_LARGEST: &str = "The casts that lost the most levels, at most 10, for checking by \
-    hand: the source file, its records (dropped ones in the next column), the time, and the pressure \
-    range that was kept.";
+const DESC_UPCAST_LARGEST: &str = "The casts with the largest upcasts, at most 10, for checking by \
+    hand: the source file, its records (the upcast records in the next column), the time, and the \
+    pressure range of the downcast.";
 
 /// The Full casts section lists at most this many of the largest casts.
 const UPCAST_TOP: usize = 10;
 
-const DESC_UPCAST_PLATFORMS: &str = "The platforms with the most levels dropped, at most 10; the full \
-    list, and every cast with its records, time and position, are in the upcast reports.";
+const DESC_UPCAST_PLATFORMS: &str = "The platforms with the most upcast levels, at most 10; the full \
+    list, and every cast with its records, time and position, are in the cast reports.";
+
+const DESC_PASSES: &str = "Profiles by mark after this stage. A mixed profile can be found by more \
+    than one test, so the test counts can add up to more than the mixed profiles.";
+
+const DESC_PASSES_PLATFORMS: &str = "The platforms with the most mixed profiles, at most 10; every up \
+    and mixed profile, with the tests' measures, is in the marks report.";
 
 const DESC_DATA_MODE: &str = "Observations per data mode for each parameter: real-time (R), \
     adjusted in real time (A), or delayed mode (D), as recorded in the source files. Percentages \
@@ -463,18 +486,19 @@ fn build_sections(p: &StemPaths, stem: &str) -> Result<Vec<Section>, Box<dyn Err
         None
     };
 
-    // 3. Cleaning (Drop bad QC → Filter by region → Drop upcasts → Drop all-NA).
+    // 3. Cleaning (Drop bad QC → Filter by region → Mark passes → Drop all-NA).
     let mut cleaning = Vec::new();
     for (title, desc, path) in [
         ("Drop bad QC", DESC_DROPQC, &p.dropqc),
         ("Filter by region", DESC_FILTER, &p.filter),
-        ("Drop upcasts", DESC_UPCAST, &p.droppres),
+        ("Mark passes", DESC_UPCAST, &p.droppres),
         ("Drop all-NA profiles", DESC_DROPNA, &p.dropna),
     ] {
-        if title == "Drop upcasts" {
+        if title == "Mark passes" {
             let counts = counts_of(path)?;
             let detail = upcast_tables(p)?;
-            if counts.is_none() && detail.is_none() {
+            let marks = pass_tables(p)?;
+            if counts.is_none() && detail.is_none() && marks.is_none() {
                 continue;
             }
             let mut tables = Vec::new();
@@ -483,7 +507,7 @@ fn build_sections(p: &StemPaths, stem: &str) -> Result<Vec<Section>, Box<dyn Err
                 tables.push(stage_table(c, baseline, None));
                 files.push(path_str(path));
             }
-            if let Some((t, f)) = detail {
+            for (t, f) in marks.into_iter().chain(detail) {
                 tables.extend(t);
                 files.extend(f);
             }
@@ -951,13 +975,23 @@ fn upcast_tables(p: &StemPaths) -> Result<Option<TablesAndFiles>, Box<dyn Error>
             .and_then(|m| m.col(name).and_then(|i| m.rows.first().and_then(|r| r.get(i))).cloned())
             .unwrap_or_default()
     };
+    // markpres's mode says whether casts were looked for; markpass's what was
+    // done with their upcasts (a 0.38 to 0.40 tree has no markpass summary: dropped).
     let mode = first("upcast");
+    let action = if p.passes.exists() {
+        let s = Tsv::read(&p.passes)?;
+        s.col("upcast").and_then(|i| s.rows.first().and_then(|r| r.get(i)).cloned()).unwrap_or_default()
+    } else {
+        "drop".to_string()
+    };
+    let kept = action == "keep";
     let mut rows = vec![
         vec![
             "Upcasts".into(),
-            match mode.as_str() {
-                "keep" => "kept (sorted with the downcast)".into(),
-                "" => "dropped (settings not known)".into(),
+            match (mode.as_str(), kept) {
+                ("keep", _) => "not looked for (sorted with the downcast)".into(),
+                (_, true) => "kept, as profiles of their own".into(),
+                ("", false) => "dropped (settings not known)".into(),
                 _ => "dropped".into(),
             },
         ],
@@ -967,9 +1001,10 @@ fn upcast_tables(p: &StemPaths) -> Result<Option<TablesAndFiles>, Box<dyn Error>
         vec!["Full casts in one record".into(), fmt_int(get("n_one_record"))],
         vec!["Casts split over records".into(), fmt_int(get("n_split_records"))],
         vec!["Groups with upcast records only (kept)".into(), fmt_int(get("n_up_only"))],
+        vec!["Casts split by direction marks".into(), fmt_int(get("n_split_by_mark"))],
         vec!["Casts kept whole (temperature or salinity only in the upcast)".into(), fmt_int(get("n_kept_whole"))],
-        vec!["Upcast records dropped".into(), fmt_int(get("n_records_dropped"))],
-        vec!["Upcast levels dropped".into(), fmt_int(get("n_levels_dropped"))],
+        vec![if kept { "Upcast records kept apart" } else { "Upcast records dropped" }.into(), fmt_int(get("n_records_dropped"))],
+        vec![if kept { "Upcast levels kept apart" } else { "Upcast levels dropped" }.into(), fmt_int(get("n_levels_dropped"))],
         vec!["Platforms with such casts".into(), fmt_int(get("n_platforms"))],
         vec!["Files with such casts".into(), fmt_int(get("n_files"))],
     ];
@@ -1028,7 +1063,7 @@ fn upcast_tables(p: &StemPaths) -> Result<Option<TablesAndFiles>, Box<dyn Error>
             tables.push(Table {
                 title: Some("Platforms".into()),
                 desc: DESC_UPCAST_PLATFORMS.into(),
-                headers: ["Platform", "In one record", "Split", "Upcast only", "Kept whole", "Levels dropped", "First", "Last"]
+                headers: ["Platform", "In one record", "Split", "Upcast only", "Kept whole", "Upcast levels", "First", "Last"]
                     .iter()
                     .map(|s| s.to_string())
                     .collect(),
@@ -1039,6 +1074,68 @@ fn upcast_tables(p: &StemPaths) -> Result<Option<TablesAndFiles>, Box<dyn Error>
     }
 
     Ok(Some((tables, file_list)))
+}
+
+/// The "Profiles by pass" and mixed-platform tables, from the summary and
+/// platforms TSVs that `markpass --pass-report` writes; `None` without them.
+fn pass_tables(p: &StemPaths) -> Result<Option<TablesAndFiles>, Box<dyn Error>> {
+    if !p.passes.exists() {
+        return Ok(None);
+    }
+    let t = Tsv::read(&p.passes)?;
+    let get = |name: &str| t.sum_u64(name);
+    let n = get("n_profiles");
+    let share = |v: u64| if n > 0 { format!("{:.2}%", 100.0 * v as f64 / n as f64) } else { String::new() };
+    let row = |label: &str, v: u64| vec![label.to_string(), fmt_int(v), share(v)];
+    let mut tables = vec![Table {
+        title: Some("Profiles by pass".into()),
+        desc: DESC_PASSES.into(),
+        headers: vec!["Mark".into(), "Profiles".into(), "Share".into()],
+        rows: vec![
+            row("Down", get("n_down")),
+            row("Up", get("n_up")),
+            row("Mixed", get("n_mixed")),
+            row("Mixed: stored order", get("n_stored")),
+            row("Mixed: repeated pressures", get("n_repeat")),
+            row("Mixed: interleaved passes", get("n_zigzag")),
+            row("All profiles", n),
+        ],
+    }];
+    let mut files = vec![path_str(&p.passes)];
+    if p.passes_platforms.exists() {
+        let pt = Tsv::read(&p.passes_platforms)?;
+        let cell = |r: &[String], name: &str| pt.col(name).and_then(|i| r.get(i)).cloned().unwrap_or_default();
+        let num = |r: &[String], name: &str| pt.col(name).map(|i| parse_u64(r.get(i))).unwrap_or(0);
+        let mut prow: Vec<&Vec<String>> = pt.rows.iter().filter(|r| num(r, "n_mixed") > 0).collect();
+        prow.sort_by(|a, b| {
+            num(b, "n_mixed").cmp(&num(a, "n_mixed")).then_with(|| cell(a, "platform_code").cmp(&cell(b, "platform_code")))
+        });
+        let body: Vec<Vec<String>> = prow
+            .iter()
+            .take(PRES_ORDER_TOP)
+            .map(|r| {
+                ["n_profiles", "n_up", "n_mixed", "n_stored", "n_repeat", "n_zigzag"]
+                    .iter()
+                    .fold(vec![cell(r, "platform_code")], |mut v, c| {
+                        v.push(fmt_int(num(r, c)));
+                        v
+                    })
+            })
+            .collect();
+        if !body.is_empty() {
+            tables.push(Table {
+                title: Some("Platforms with mixed profiles".into()),
+                desc: DESC_PASSES_PLATFORMS.into(),
+                headers: ["Platform", "Profiles", "Up", "Mixed", "Stored order", "Repeated pressures", "Interleaved"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                rows: body,
+            });
+            files.push(path_str(&p.passes_platforms));
+        }
+    }
+    Ok(Some((tables, files)))
 }
 
 /// "By case" and "Largest casts" tables from the upcast profiles TSV.
@@ -1052,6 +1149,7 @@ fn upcast_case_tables(pt: &Tsv) -> Vec<Table> {
         ("one_record", "Full cast in one record"),
         ("split_records", "Split over records"),
         ("up_only", "Upcast records only"),
+        ("split_by_mark", "Split by direction marks"),
         ("kept_whole", "Kept whole"),
     ] {
         let rows: Vec<&Vec<String>> = pt.rows.iter().filter(|r| cell(r, "case") == case).collect();
@@ -1071,7 +1169,7 @@ fn upcast_case_tables(pt: &Tsv) -> Vec<Table> {
     let mut tables = vec![Table {
         title: Some("By case".into()),
         desc: DESC_UPCAST_CASES.into(),
-        headers: ["Case", "Casts", "Records", "Records dropped", "Levels kept", "Levels dropped"]
+        headers: ["Case", "Casts", "Records", "Upcast records", "Downcast levels", "Upcast levels"]
             .iter()
             .map(|s| s.to_string())
             .collect(),
@@ -1105,7 +1203,7 @@ fn upcast_case_tables(pt: &Tsv) -> Vec<Table> {
         tables.push(Table {
             title: Some("Largest casts".into()),
             desc: DESC_UPCAST_LARGEST.into(),
-            headers: ["File", "Records", "Dropped", "Time", "Case", "Kept", "Dropped levels", "Pressure kept (dbar)"]
+            headers: ["File", "Records", "Upcast records", "Time", "Case", "Downcast levels", "Upcast levels", "Downcast pressure (dbar)"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
