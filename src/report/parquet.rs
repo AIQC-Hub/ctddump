@@ -40,6 +40,10 @@ const MEASURES: [&str; 3] = ["temp", "psal", "pres"];
 /// the source file) are counted separately as `<param>_dm_unknown`.
 const DM_CODES: [&str; 3] = ["R", "A", "D"];
 
+/// The profile counts by `cast_pass` that the report adds: `down` is the rest.
+const PASS_COUNTS: [(&str, &str); 2] =
+    [(crate::passes::PASS_UP, "up_profiles"), (crate::passes::PASS_MIXED, "mixed_profiles")];
+
 /// Suffix of the count of `<param>_dm` cells holding no code.
 const DM_UNKNOWN: &str = "unknown";
 
@@ -48,6 +52,10 @@ struct Opts {
     /// A `markdup` `is_dup` column is present: the report also summarises
     /// duplicate counts; otherwise the duplicate columns are omitted entirely.
     has_dup: bool,
+    /// A `markpass` `cast_pass` column is present: the report also counts the
+    /// `up` and `mixed` profiles (`up_profiles`, `mixed_profiles`), and the
+    /// profile level carries `cast_pass` and `mixed_by`.
+    has_pass: bool,
     /// The measures whose `<param>_dm` column is present: each gets per-code
     /// observation counts. Files converted before the data-mode columns existed
     /// have none, and their report is unchanged.
@@ -58,6 +66,8 @@ impl Opts {
     fn from_schema(schema: &Schema) -> Opts {
         Opts {
             has_dup: schema.index_of("is_dup").is_some(),
+            has_pass: schema.index_of(crate::passes::COL_CAST_PASS).is_some()
+                && schema.index_of(crate::passes::COL_MIXED_BY).is_some(),
             dm: MEASURES
                 .into_iter()
                 .filter(|m| schema.index_of(&format!("{m}_dm")).is_some())
@@ -170,6 +180,12 @@ fn platform_qc(lf: LazyFrame, o: &Opts) -> LazyFrame {
         prof_agg.push(col("is_dup").first());
         plat_agg.push(col("is_dup").sum().alias("dup_profiles"));
     }
+    if o.has_pass {
+        prof_agg.push(col(crate::passes::COL_CAST_PASS).first());
+        for (v, name) in PASS_COUNTS {
+            plat_agg.push(col(crate::passes::COL_CAST_PASS).eq(lit(v)).sum().alias(name));
+        }
+    }
     lf.group_by([col("platform_code"), col("profile_no")])
         .agg(prof_agg)
         .group_by([col("platform_code")])
@@ -194,6 +210,9 @@ fn platform_report(lf: LazyFrame, o: &Opts) -> Result<DataFrame, Box<dyn Error>>
     ];
     if o.has_dup {
         select_cols.push(col("dup_profiles"));
+    }
+    if o.has_pass {
+        select_cols.extend(PASS_COUNTS.iter().map(|(_, n)| col(*n)));
     }
     select_cols.extend(geo_cols());
     select_cols.extend(measure_cols(o));
@@ -224,6 +243,10 @@ fn profile_report(lf: LazyFrame, o: &Opts) -> Result<DataFrame, Box<dyn Error>> 
         if o.has_dup {
             v.push(col("is_dup").first().alias("is_dup"));
         }
+        if o.has_pass {
+            v.push(col(crate::passes::COL_CAST_PASS).first());
+            v.push(col(crate::passes::COL_MIXED_BY).first());
+        }
         v.extend(measure_aggs(o));
         v
     };
@@ -240,6 +263,10 @@ fn profile_report(lf: LazyFrame, o: &Opts) -> Result<DataFrame, Box<dyn Error>> 
     ];
     if o.has_dup {
         select_cols.push(col("is_dup"));
+    }
+    if o.has_pass {
+        select_cols.push(col(crate::passes::COL_CAST_PASS));
+        select_cols.push(col(crate::passes::COL_MIXED_BY));
     }
     select_cols.extend(measure_cols(o));
 
@@ -275,6 +302,9 @@ fn global_report(lf: LazyFrame, o: &Opts) -> Result<DataFrame, Box<dyn Error>> {
             if o.has_dup {
                 v.push(col("is_dup").first());
             }
+            if o.has_pass {
+                v.push(col(crate::passes::COL_CAST_PASS).first());
+            }
             v
         })
         .collect()?;
@@ -299,6 +329,12 @@ fn global_report(lf: LazyFrame, o: &Opts) -> Result<DataFrame, Box<dyn Error>> {
     if o.has_dup {
         let dup_profiles = profiles.column("is_dup")?.bool()?.sum().unwrap_or(0);
         cols.push(Series::new("dup_profiles".into(), vec![dup_profiles]));
+    }
+    if o.has_pass {
+        let pass = profiles.column(crate::passes::COL_CAST_PASS)?.str()?;
+        for (v, name) in PASS_COUNTS {
+            cols.push(Series::new(name.into(), vec![count_eq(pass, v)]));
+        }
     }
     for name in ["longitude", "latitude"] {
         cols.push(base.column(format!("{name}_min").as_str())?.clone());

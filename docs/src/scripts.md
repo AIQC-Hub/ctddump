@@ -88,7 +88,7 @@ The granularity differs by script:
 - **`clean_data.sh` and `dedup_data.sh`** default to **per file**: one worker
   per merged file (a *stem* within a region), the finest granularity (8 files
   across the three regions). Each file runs its whole stage chain (e.g.
-  `dropqc → filter → droppres → dropna`, each with its report) in order. Pass `--by-region` for one
+  `dropqc → filter → markpass → dropna`, each with its report) in order. Pass `--by-region` for one
   worker per region instead (coarser), or `--sequential` for no parallelism.
 - **`convert_data.sh`** defaults to **per unit**: one worker per
   *(region, product)*, where each region's three products are its regional NRT,
@@ -226,10 +226,11 @@ per-file Parquet of each unit (`output/convert/<region>/<product>/`, kept
 after the merge). It writes:
 
 - a marked copy to `output/convert/marked/<region>/<product>/`, which is what
-  the merge reads: five extra columns mark the upcast levels of full down-and-up
-  casts and keep each level's source record, order and direction mark through
-  the merge;
-  `clean_data.sh`'s `droppres` drops the marked levels and removes the columns;
+  the merge reads: six extra columns mark the upcast levels of full down-and-up
+  casts (which the merge keeps apart, as profiles of their own) and the records
+  that hold two or more passes, and keep each level's source record, order and
+  direction mark through the merge; `clean_data.sh`'s `markpass` marks every
+  profile and removes the columns;
 - `report/convert/checkpres/<stem>.profiles.tsv`, `.platforms.tsv` and
   `.summary.tsv`: the profiles whose pressure does not increase in the source
   order, shown in the summary page's **Pressure order** section;
@@ -238,13 +239,14 @@ after the merge). It writes:
   files, with the settings and the measures that `sweep` reads;
 - `report/convert/upcast/<stem>.direction.tsv`: every record by its direction
   mark against its stored order, shown in the summary page's **Direction
-  marks** section and on the cross-product **Full casts** page.
+  marks** section and on the cross-product **Full casts** page;
+- `report/convert/upcast/<stem>.passes.tsv`: the records whose stored order
+  holds two or more passes.
 
 The merge runs `concat convert` with its defaults, so **the merged Parquet has
 each profile's observations sorted by increasing pressure**, and observations
-without a pressure value are dropped. Full casts are still whole in the merged
-Parquet: their upcast levels are sorted with the rest until `droppres` drops
-them. Every later phase works on this order.
+without a pressure value are dropped. The upcast of a full cast is a profile of
+its own there, beside its downcast. Every later phase works on this order.
 See [Row order and numbering](./output-schema.md#row-order-and-numbering).
 
 `merge` marks and merges the per-file Parquet that `process` already wrote
@@ -267,23 +269,27 @@ region and QC filters.
 ## `clean_data.sh`
 
 Cleans the merged Parquet from phase 1. Commands: `dropqc`, `filter`,
-`droppres`, `dropna`, `report`, `all` *(default)*. The stages chain
-`output/convert → clean/dropqc → clean/filter → clean/droppres → clean/dropna`,
+`markpass` (also accepted as `droppres`), `dropna`, `report`, `all`
+*(default)*. The stages chain
+`output/convert → clean/dropqc → clean/filter → clean/markpass → clean/dropna`,
 with a summary of each stage in `report/clean/<stage>/`. The `filter` step
-applies each region's bounding box(es). The `droppres` step drops the upcast
-levels that `markpres` marked and writes the casts it dropped to
-`report/clean/droppres/<stem>.profiles.tsv`, `.platforms.tsv` and
-`.summary.tsv`: the counts inside the region box, after QC, shown in the summary
-page's **Drop upcasts** stage.
+applies each region's bounding box(es). The `markpass` step marks every profile
+`down`, `up` or `mixed` (the `cast_pass` and `mixed_by` columns), and writes
+the marks to `report/clean/markpass/<stem>.summary.tsv`, `.platforms.tsv` and
+`.profiles.tsv` (the up and mixed profiles), and the full casts to
+`report/clean/markpass/<stem>.casts.summary.tsv`, `.casts.profiles.tsv` and
+`.casts.platforms.tsv`: the counts inside the region box, after QC, shown in
+the summary page's **Mark passes** stage. With `--upcast drop`, it drops the
+upcasts instead of keeping them, as ctddump 0.38 to 0.40 did.
 
 `dropqc`, `filter` and `dropna` each drop whole profiles, so their order among
-themselves does not change the result. `droppres` runs after `dropqc` and
+themselves does not change the result. `markpass` runs after `dropqc` and
 `filter`, so its counts are those of the data that is kept, and before
-`dropna`, which must judge a profile without its upcast (a profile whose only
-salinity values are in its upcast has none once the upcast is dropped).
+`dropna`, which with `--upcast drop` must judge a profile without its upcast.
 
 ```bash
-scripts/clean_data.sh                       # dropqc → filter → droppres → dropna, all regions
+scripts/clean_data.sh                       # dropqc → filter → markpass → dropna, all regions
+scripts/clean_data.sh --upcast drop         # as 0.38 to 0.40: drop the upcasts
 scripts/clean_data.sh -y all baltic         # skip the prompt, Baltic only
 ```
 
@@ -348,7 +354,7 @@ section is simply omitted.
 After the per-stem pages it writes one cross-product page, `summary/upcast.md`
 ([`report upcast`](./commands/report.md#report-upcast)), on the full casts of
 every selected product that has upcast reports: the counts by product in the
-cleaned data (from `droppres`), the `convert_data.sh sweep` results when present, and the casts listed in
+cleaned data (from `markpass`), the `convert_data.sh sweep` results when present, and the casts listed in
 `report/convert/upcast/check.tsv` when that file exists. When the sweep exists it
 also writes `summary/upcast-plots.md`
 ([`report upcast-plots`](./commands/report.md#report-upcast-plots)): the records

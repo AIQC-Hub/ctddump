@@ -90,6 +90,9 @@ pub struct UpcastConfig {
     pub min_rise: f64,
     /// Smallest rise (or descent) of a pass, in dbar.
     pub min_dbar: f64,
+    /// Split a group by the records' direction marks when the pressures do not:
+    /// its `A` records become the upcast, its `D` records the downcast.
+    pub direction_split: bool,
 }
 
 impl Default for UpcastConfig {
@@ -99,6 +102,7 @@ impl Default for UpcastConfig {
             min_levels: DEFAULT_MIN_LEVELS,
             min_rise: DEFAULT_MIN_RISE,
             min_dbar: DEFAULT_MIN_DBAR,
+            direction_split: true,
         }
     }
 }
@@ -259,6 +263,10 @@ pub enum CastCase {
     /// A full cast in one record or split over records, kept whole because
     /// temperature or salinity has valid values only in the upcast.
     KeptWhole,
+    /// A downcast and an upcast in separate records that the pressures do not
+    /// tell apart (the upcast stored going down), split by the records'
+    /// direction marks: `A` records are the upcast.
+    SplitByMark,
 }
 
 impl CastCase {
@@ -268,6 +276,7 @@ impl CastCase {
             CastCase::SplitRecords => "split_records",
             CastCase::UpOnly => "up_only",
             CastCase::KeptWhole => "kept_whole",
+            CastCase::SplitByMark => "split_by_mark",
         }
     }
 }
@@ -314,6 +323,10 @@ pub enum Outcome {
     /// A record of a cast kept whole: dropping the upcast would leave no valid
     /// temperature or salinity in the cast.
     KeptWhole,
+    /// An `A` record of a cast split by the direction marks: the upcast.
+    MarkUp,
+    /// A `D` record of a cast split by the direction marks: the downcast.
+    MarkDown,
 }
 
 impl Outcome {
@@ -325,12 +338,23 @@ impl Outcome {
             Outcome::KeptDown => "kept_down",
             Outcome::KeptUpOnly => "kept_up_only",
             Outcome::KeptWhole => "kept_whole",
+            Outcome::MarkUp => "mark_up",
+            Outcome::MarkDown => "mark_down",
         }
     }
 
     pub fn parse(s: &str) -> Option<Outcome> {
-        [Outcome::Sorted, Outcome::Trimmed, Outcome::Dropped, Outcome::KeptDown, Outcome::KeptUpOnly, Outcome::KeptWhole]
-            .into_iter()
+        [
+            Outcome::Sorted,
+            Outcome::Trimmed,
+            Outcome::Dropped,
+            Outcome::KeptDown,
+            Outcome::KeptUpOnly,
+            Outcome::KeptWhole,
+            Outcome::MarkUp,
+            Outcome::MarkDown,
+        ]
+        .into_iter()
             .find(|o| o.as_str() == s)
     }
 }
@@ -368,6 +392,8 @@ pub struct Found {
     /// Every record, by direction mark against its pressures (`markpres` only:
     /// a recount sees only the measured records).
     pub directions: DirectionTally,
+    /// The records whose stored order holds two or more passes (`markpres` only).
+    pub passes: Vec<PassRow>,
 }
 
 impl Found {
@@ -377,6 +403,7 @@ impl Found {
         for (k, v) in o.directions {
             *self.directions.entry(k).or_insert(0) += v;
         }
+        self.passes.extend(o.passes);
     }
 }
 
@@ -501,7 +528,57 @@ pub fn decide(recs: &mut [RecInfo], cfg: &UpcastConfig) -> (Vec<Outcome>, Option
         }
         return (outcomes, Some(CastCase::KeptWhole));
     }
+    if case.is_none() && cfg.direction_split {
+        return split_by_mark(recs, outcomes);
+    }
     (outcomes, case)
+}
+
+/// A group the pressures leave alone, split by its records' direction marks when
+/// it holds at least one `D` and one `A` record: `A` records are the upcast,
+/// `D` records the downcast, the others (no mark, `U`) stay with the downcast.
+/// Not split when either part would be left without valid temperature or
+/// salinity that the other part has.
+fn split_by_mark(recs: &[RecInfo], mut outcomes: Vec<Outcome>) -> (Vec<Outcome>, Option<CastCase>) {
+    let has = |d: &str| recs.iter().any(|r| r.direction == d && r.m.is_some());
+    if !(has("D") && has("A")) {
+        return (outcomes, None);
+    }
+    let split: Vec<Outcome> = recs
+        .iter()
+        .map(|r| match (r.direction.as_str(), r.m.is_some()) {
+            ("A", true) => Outcome::MarkUp,
+            ("D", true) => Outcome::MarkDown,
+            _ => Outcome::Sorted,
+        })
+        .collect();
+    if loses_a_variable(recs, &split) || !separable(recs, &split) {
+        return (outcomes, None);
+    }
+    outcomes = split;
+    (outcomes, Some(CastCase::SplitByMark))
+}
+
+/// Whether the upcast of a decided cast can be kept as its own profile: it has
+/// valid temperature, and valid salinity, wherever the downcast has some.
+/// Otherwise `dropna` would drop the upcast profile, which the merged profile
+/// kept, so the cast stays whole.
+pub fn separable(recs: &[RecInfo], outcomes: &[Outcome]) -> bool {
+    (0..2).all(|v| {
+        let (mut down, mut up) = (0usize, 0usize);
+        for (r, o) in recs.iter().zip(outcomes) {
+            let (d, u) = r.valid.pairs()[v];
+            match o {
+                Outcome::Trimmed => {
+                    down += d;
+                    up += u;
+                }
+                Outcome::Dropped | Outcome::MarkUp => up += d + u,
+                _ => down += d + u,
+            }
+        }
+        !(down > 0 && up == 0)
+    })
 }
 
 /// Whether dropping the upcast would leave the group without a variable that
@@ -518,7 +595,7 @@ fn loses_a_variable(recs: &[RecInfo], outcomes: &[Outcome]) -> bool {
                     kept += down;
                     dropped += up;
                 }
-                Outcome::Dropped => dropped += down + up,
+                Outcome::Dropped | Outcome::MarkUp => dropped += down + up,
                 _ => kept += down + up,
             }
         }
@@ -555,7 +632,7 @@ pub fn report_group(meta: &GroupMeta, recs: &[RecInfo], outcomes: &[Outcome], ca
     let mut dropped_profile_nos = Vec::new();
     for (r, o) in recs.iter().zip(outcomes) {
         match o {
-            Outcome::Dropped => {
+            Outcome::Dropped | Outcome::MarkUp => {
                 n_dropped += r.n_obs as u64;
                 dropped_profile_nos.push(r.profile_no);
             }
@@ -581,7 +658,9 @@ pub fn report_group(meta: &GroupMeta, recs: &[RecInfo], outcomes: &[Outcome], ca
     let upcast = recs
         .iter()
         .zip(outcomes)
-        .filter(|(_, o)| matches!(o, Outcome::Trimmed | Outcome::Dropped | Outcome::KeptUpOnly | Outcome::KeptWhole))
+        .filter(|(_, o)| {
+            matches!(o, Outcome::Trimmed | Outcome::Dropped | Outcome::KeptUpOnly | Outcome::KeptWhole | Outcome::MarkUp)
+        })
         .filter_map(|(r, _)| r.m)
         .max_by(|a, b| a.rise.partial_cmp(&b.rise).unwrap_or(std::cmp::Ordering::Equal));
     let mut profile_nos: Vec<u32> = recs.iter().map(|r| r.profile_no).collect();
@@ -618,6 +697,60 @@ pub const MARK_COLUMNS: [&str; 4] = [COL_SRC_PROFILE_NO, COL_SRC_OBSERVATION_NO,
 pub const COL_SRC_DIRECTION: &str = "src_direction";
 /// The per-profile direction column written by `convert`.
 pub const COL_DIRECTION: &str = "direction";
+/// Which pass each row belongs to, from the stored order ([`Pass`]): written by
+/// `markpres` (from 0.41), keyed on by `concat convert` (an `up` row joins only
+/// other `up` rows), and removed by `markpass`.
+pub const COL_SRC_PASS: &str = "src_pass";
+
+/// The value of [`COL_SRC_PASS`] for one row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pass {
+    /// A downcast, or a record with no sign of a second pass.
+    Down,
+    /// The upcast of a cast `markpres` separates (or of a group of up records
+    /// only): `concat` makes it a profile of its own.
+    Up,
+    /// A record whose stored order holds two or more passes it cannot separate
+    /// (test 1 of [`crate::passes`]).
+    Mixed,
+    /// A full cast kept whole: as one profile, both passes are sorted together.
+    /// `markpass` marks it mixed, except in drop mode where its upcast is
+    /// dropped (outcome other than `kept_whole`), leaving the downcast.
+    Whole,
+}
+
+impl Pass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Pass::Down => "down",
+            Pass::Up => "up",
+            Pass::Mixed => "mixed",
+            Pass::Whole => "whole",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Pass> {
+        [Pass::Down, Pass::Up, Pass::Mixed, Pass::Whole].into_iter().find(|p| p.as_str() == s)
+    }
+}
+
+/// A record whose stored order holds two or more passes (test 1), for
+/// `<prefix>.passes.tsv`.
+#[derive(Debug, Clone)]
+pub struct PassRow {
+    pub filename: String,
+    pub platform_code: String,
+    pub profile_no: u32,
+    pub ts_ms: Option<i64>,
+    pub lon: f64,
+    pub lat: f64,
+    pub n_pres: usize,
+    pub pres_min: f32,
+    pub pres_max: f32,
+    pub passes: Vec<crate::passes::Dir>,
+    pub outcome: Outcome,
+    pub direction: String,
+}
 
 /// Per-row marks for one frame, in its row order.
 #[derive(Debug, Default)]
@@ -627,6 +760,8 @@ pub struct Marks {
     pub is_upcast: Vec<bool>,
     /// The outcome of the row's record.
     pub outcome: Vec<Outcome>,
+    /// The pass the row belongs to.
+    pub pass: Vec<Pass>,
 }
 
 /// Detect full casts in `df` (rows in stored order; whole files, so every record
@@ -634,13 +769,15 @@ pub struct Marks {
 /// `profile_no`, `profile_timestamp`, `longitude`, `latitude` and `pres`, and
 /// optionally `filename`. Returns the per-row marks, one [`CastRow`] per handled
 /// cast and one [`MeasureRow`] per record looked at. With [`UpcastMode::Keep`],
-/// nothing is marked and nothing found.
+/// no cast is found or separated; the records whose stored order holds two or
+/// more passes are still marked [`Pass::Mixed`].
 pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dyn Error>> {
     let h = df.height();
-    let mut marks = Marks { is_upcast: vec![false; h], outcome: vec![Outcome::Sorted; h] };
-    if cfg.mode == UpcastMode::Keep || h == 0 {
+    let mut marks = Marks { is_upcast: vec![false; h], outcome: vec![Outcome::Sorted; h], pass: vec![Pass::Down; h] };
+    if h == 0 {
         return Ok((marks, Found::default()));
     }
+    let find_casts = cfg.mode != UpcastMode::Keep;
     let fname_s = match df.column("filename") {
         Ok(c) => c.cast(&DataType::String)?,
         Err(_) => Series::new("filename".into(), vec![""; h]),
@@ -712,6 +849,7 @@ pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dy
         // Measure each record; `cut` is the row of its deepest level.
         let mut recs = Vec::with_capacity(records.len());
         let mut cuts = Vec::with_capacity(records.len());
+        let mut multi = Vec::with_capacity(records.len());
         for rec in records {
             let finite: Vec<(usize, f32)> = rec
                 .rows
@@ -721,6 +859,9 @@ pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dy
             let vals: Vec<f32> = finite.iter().map(|&(_, v)| v).collect();
             let m = measure(&vals, cfg);
             let cut = m.map(|m| finite[m.k].0);
+            // Test 1: two or more passes in the stored order.
+            let passes = crate::passes::stored_passes(&vals, cfg);
+            multi.push(crate::passes::is_multi_pass(&passes).then_some(passes));
             // Every stored row after the deepest level (missing pressures there too).
             let n_rows_after = cut.map_or(0, |c| rec.rows.iter().filter(|&&r| r > c).count());
             let mut valid = Valid::default();
@@ -746,21 +887,6 @@ pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dy
             });
             cuts.push(cut);
         }
-        let (outcomes, case) = decide(&mut recs, cfg);
-        for r in &recs {
-            let class = r.m.as_ref().map_or("no_pres", Measures::class);
-            *found.directions.entry((p.clone(), r.direction.clone(), stored_order(r.m.as_ref()), class)).or_insert(0) += 1;
-        }
-        for ((rec, o), cut) in records.iter().zip(&outcomes).zip(&cuts) {
-            for &r in &rec.rows {
-                marks.outcome[r] = *o;
-            }
-            match (o, cut) {
-                (Outcome::Trimmed, Some(c)) => rec.rows.iter().filter(|&&r| r > *c).for_each(|&r| marks.is_upcast[r] = true),
-                (Outcome::Dropped, _) => rec.rows.iter().for_each(|&r| marks.is_upcast[r] = true),
-                _ => {}
-            }
-        }
         let meta = GroupMeta {
             filename: f.clone(),
             platform_code: p.clone(),
@@ -768,7 +894,61 @@ pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dy
             lon: f64::from_bits(*lo),
             lat: f64::from_bits(*la),
         };
-        report_group(&meta, &recs, &outcomes, case, &mut found);
+        let (outcomes, case) = if find_casts {
+            decide(&mut recs, cfg)
+        } else {
+            (vec![Outcome::Sorted; recs.len()], None)
+        };
+        // Both parts of a separated cast keep their variables, or it stays whole.
+        let apart = separable(&recs, &outcomes);
+        for r in &recs {
+            let class = r.m.as_ref().map_or("no_pres", Measures::class);
+            *found.directions.entry((p.clone(), r.direction.clone(), stored_order(r.m.as_ref()), class)).or_insert(0) += 1;
+        }
+        for (((rec, info), o), (cut, mp)) in records.iter().zip(&recs).zip(&outcomes).zip(cuts.iter().zip(&multi)) {
+            for &r in &rec.rows {
+                marks.outcome[r] = *o;
+            }
+            match (o, cut) {
+                (Outcome::Trimmed, Some(c)) => rec.rows.iter().filter(|&&r| r > *c).for_each(|&r| marks.is_upcast[r] = true),
+                (Outcome::Dropped | Outcome::MarkUp, _) => rec.rows.iter().for_each(|&r| marks.is_upcast[r] = true),
+                _ => {}
+            }
+            let whole_or = |p: Pass| if apart { p } else { Pass::Whole };
+            for &r in &rec.rows {
+                marks.pass[r] = if mp.is_some() {
+                    Pass::Mixed
+                } else {
+                    match (o, cut) {
+                        (Outcome::Trimmed, Some(c)) => whole_or(if r > *c { Pass::Up } else { Pass::Down }),
+                        (Outcome::Dropped | Outcome::MarkUp, _) => whole_or(Pass::Up),
+                        (Outcome::KeptDown | Outcome::MarkDown | Outcome::Trimmed, _) => whole_or(Pass::Down),
+                        (Outcome::KeptWhole, _) => Pass::Whole,
+                        (Outcome::KeptUpOnly, _) => Pass::Up,
+                        (Outcome::Sorted, _) => Pass::Down,
+                    }
+                };
+            }
+            if let (Some(passes), Some(m)) = (mp, info.m) {
+                found.passes.push(PassRow {
+                    filename: meta.filename.clone(),
+                    platform_code: meta.platform_code.clone(),
+                    profile_no: rec.profile_no,
+                    ts_ms: meta.ts_ms,
+                    lon: meta.lon,
+                    lat: meta.lat,
+                    n_pres: m.n,
+                    pres_min: m.min,
+                    pres_max: m.max,
+                    passes: passes.clone(),
+                    outcome: *o,
+                    direction: rec.direction.clone(),
+                });
+            }
+        }
+        if find_casts {
+            report_group(&meta, &recs, &outcomes, case, &mut found);
+        }
     }
     Ok((marks, found))
 }
@@ -898,41 +1078,42 @@ struct PlatAgg {
     n_split_records: u64,
     n_up_only: u64,
     n_kept_whole: u64,
+    n_split_by_mark: u64,
     n_records_dropped: u64,
     n_levels_dropped: u64,
     first: Option<i64>,
     last: Option<i64>,
 }
 
-fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
     let mut s: OsString = prefix.as_os_str().to_owned();
     s.push(suffix);
     PathBuf::from(s)
 }
 
-fn fmt_ts(ts_ms: Option<i64>) -> String {
+pub(crate) fn fmt_ts(ts_ms: Option<i64>) -> String {
     ts_ms.and_then(DateTime::from_timestamp_millis).map(|dt| dt.naive_utc().to_string()).unwrap_or_default()
 }
 
-fn fmt_date(ts_ms: Option<i64>) -> String {
+pub(crate) fn fmt_date(ts_ms: Option<i64>) -> String {
     ts_ms
         .and_then(DateTime::from_timestamp_millis)
         .map(|dt| dt.format("%Y-%m-%d").to_string())
         .unwrap_or_default()
 }
 
-fn join_u32(v: &[u32]) -> String {
+pub(crate) fn join_u32(v: &[u32]) -> String {
     v.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
 }
 
-fn create(path: &Path) -> Result<std::io::BufWriter<std::fs::File>, Box<dyn Error>> {
+pub(crate) fn create(path: &Path) -> Result<std::io::BufWriter<std::fs::File>, Box<dyn Error>> {
     Ok(std::io::BufWriter::new(
         std::fs::File::create(path).map_err(|e| format!("Cannot create {}: {}", path.display(), e))?,
     ))
 }
 
 /// Format a share or dbar value: 4 decimals, empty for NaN.
-fn fmt_f(v: f64) -> String {
+pub(crate) fn fmt_f(v: f64) -> String {
     if v.is_finite() { format!("{v:.4}") } else { String::new() }
 }
 
@@ -1003,6 +1184,7 @@ pub fn write_reports(
             CastCase::SplitRecords => a.n_split_records += 1,
             CastCase::UpOnly => a.n_up_only += 1,
             CastCase::KeptWhole => a.n_kept_whole += 1,
+            CastCase::SplitByMark => a.n_split_by_mark += 1,
         }
         a.n_records_dropped += r.dropped_profile_nos.len() as u64;
         a.n_levels_dropped += r.n_dropped;
@@ -1014,12 +1196,12 @@ pub fn write_reports(
     let mut f = create(&with_suffix(prefix, ".platforms.tsv"))?;
     writeln!(
         f,
-        "platform_code\tn_files\tn_one_record\tn_split_records\tn_up_only\tn_kept_whole\tn_records_dropped\tn_levels_dropped\tfirst_date\tlast_date"
+        "platform_code\tn_files\tn_one_record\tn_split_records\tn_up_only\tn_kept_whole\tn_records_dropped\tn_levels_dropped\tfirst_date\tlast_date\tn_split_by_mark"
     )?;
     for (code, a) in &plats {
         writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             code,
             a.files.len(),
             a.n_one_record,
@@ -1030,6 +1212,7 @@ pub fn write_reports(
             a.n_levels_dropped,
             fmt_date(a.first),
             fmt_date(a.last),
+            a.n_split_by_mark,
         )?;
     }
     f.flush()?;
@@ -1042,14 +1225,14 @@ pub fn write_reports(
     }
     writeln!(
         f,
-        "n_one_record\tn_split_records\tn_up_only\tn_kept_whole\tn_records_dropped\tn_levels_dropped\tn_platforms\tn_files"
+        "n_one_record\tn_split_records\tn_up_only\tn_kept_whole\tn_records_dropped\tn_levels_dropped\tn_platforms\tn_files\tn_split_by_mark"
     )?;
     if let Some(cfg) = cfg {
         write!(f, "{}\t{}\t{}\t{}\t", cfg.mode.as_str(), cfg.min_levels, cfg.min_rise, cfg.min_dbar)?;
     }
     writeln!(
         f,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         count(CastCase::OneRecord),
         count(CastCase::SplitRecords),
         count(CastCase::UpOnly),
@@ -1058,6 +1241,7 @@ pub fn write_reports(
         rows.iter().map(|r| r.n_dropped).sum::<u64>(),
         plats.len(),
         files.len(),
+        count(CastCase::SplitByMark),
     )?;
     f.flush()?;
     Ok(())
@@ -1070,6 +1254,40 @@ pub fn write_directions(prefix: &Path, tally: &DirectionTally) -> Result<(), Box
     writeln!(f, "platform_code\tdirection\tstored\tclass\tn_records")?;
     for ((pc, dir, stored, class), n) in tally {
         writeln!(f, "{pc}\t{dir}\t{stored}\t{class}\t{n}")?;
+    }
+    f.flush()?;
+    Ok(())
+}
+
+/// Write `<prefix>.passes.tsv`: the records whose stored order holds two or more
+/// passes (test 1), sorted by platform, file and record, with their passes in
+/// stored order (e.g. `down,down`).
+pub fn write_passes(prefix: &Path, rows: &mut [PassRow]) -> Result<(), Box<dyn Error>> {
+    rows.sort_by(|a, b| (&a.platform_code, &a.filename, a.profile_no).cmp(&(&b.platform_code, &b.filename, b.profile_no)));
+    let mut f = create(&with_suffix(prefix, ".passes.tsv"))?;
+    writeln!(
+        f,
+        "filename\tplatform_code\tprofile_no\tprofile_timestamp\tlongitude\tlatitude\tn_pres\tpres_min\tpres_max\t\
+         passes\toutcome\tdirection"
+    )?;
+    for r in rows.iter() {
+        let passes: Vec<&str> = r.passes.iter().map(|d| d.as_str()).collect();
+        writeln!(
+            f,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.filename,
+            r.platform_code,
+            r.profile_no,
+            fmt_ts(r.ts_ms),
+            r.lon,
+            r.lat,
+            r.n_pres,
+            r.pres_min,
+            r.pres_max,
+            passes.join(","),
+            r.outcome.as_str(),
+            r.direction,
+        )?;
     }
     f.flush()?;
     Ok(())

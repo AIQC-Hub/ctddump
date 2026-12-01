@@ -57,12 +57,14 @@ before merging.
 
 Sorting a full down-and-up CTD cast by pressure interleaves its two passes.
 The merge itself does not tell them apart: run [`markpres`](./markpres.md) on
-the per-file Parquet first, merge its marked copies, and drop the upcasts with
-[`droppres`](./droppres.md) after the QC and region filters. The merge carries
+the per-file Parquet first, merge its marked copies, and mark the profiles with
+[`markpass`](./markpass.md) after the QC and region filters. The merge carries
 `markpres`'s columns (`src_profile_no`, `src_observation_no`, `src_direction`,
-`upcast_outcome`, `is_upcast`) like any other, so the marked levels are sorted
-with the rest until `droppres` drops them. On unmarked files, the merge's output
-is that of ctddump 0.37.2.
+`src_pass`, `upcast_outcome`, `is_upcast`) like any other, and keys on one of
+them: the rows `markpres` marked as a separated upcast (`src_pass = up`) form a
+profile of their own, with the platform, time and position of their downcast
+and the next `profile_no`. No other profile's number moves. On unmarked files,
+the merge's output is that of ctddump 0.37.2.
 
 ### Examples
 

@@ -50,6 +50,9 @@ Every row also reports:
   reports as before.
 - `dup_profiles` (`global`/`platform`) or `is_dup` (`profile`): only when the
   file has a [`markdup`](./markdup.md) `is_dup` column.
+- `up_profiles` and `mixed_profiles` (`global`/`platform`), or `cast_pass` and
+  `mixed_by` (`profile`): only when the file has [`markpass`](./markpass.md)'s
+  columns. The other profiles are `down`.
 
 ```bash
 # Per-platform summary
@@ -100,7 +103,7 @@ paths under `--report-dir` (default `report`) and `--out-dir` (default `output`)
 | Direction marks | `report/convert/upcast/<stem>.direction.tsv` (from `markpres --upcast-report`) |
 | Cleaning → Drop bad QC | `report/clean/dropqc/<stem>.parquet.tsv` |
 | Cleaning → Filter by region | `report/clean/filter/<stem>.parquet.tsv` |
-| Cleaning → Drop upcasts | `report/clean/droppres/<stem>.parquet.tsv`, and `<stem>.summary.tsv`, `.profiles.tsv` and `.platforms.tsv` there (from `droppres --report`), with the settings from `report/convert/upcast/<stem>.summary.tsv` (from `markpres --upcast-report`) |
+| Cleaning → Mark passes | `report/clean/markpass/<stem>.parquet.tsv`; the marks in `<stem>.summary.tsv` and `.platforms.tsv` there (from `markpass --pass-report`); the casts in `<stem>.casts.summary.tsv`, `.casts.profiles.tsv` and `.casts.platforms.tsv` there (from `markpass --report`), with the settings from `report/convert/upcast/<stem>.summary.tsv` (from `markpres --upcast-report`). A tree from 0.38 to 0.40, with `report/clean/droppres/` and its `<stem>.summary.tsv`, `.profiles.tsv` and `.platforms.tsv`, is read too |
 | Cleaning → Drop all-NA profiles | `report/clean/dropna/<stem>.parquet.tsv` |
 | Deduplication → Mark duplicates | `report/dedup/markdup/<stem>.parquet.tsv` **and** `output/dedup/markdup/<stem>.dups.tsv` |
 | Deduplication → Remove duplicates | `report/dedup/dedup/<stem>.parquet.tsv` |
@@ -119,7 +122,7 @@ used.
 The two **Deduplication** stages ran on the cleaned data, not on the original, so
 their tables carry three further columns, `Cleaned`, `% of cleaned` and
 `Deleted (cleaned)`, comparing them against the **last cleaning stage present**
-(Drop all-NA, else Drop upcasts, else Filter, else Drop bad QC). When no cleaning stage ran there is
+(Drop all-NA, else Mark passes, else Filter, else Drop bad QC). When no cleaning stage ran there is
 nothing to compare against and the columns are omitted.
 
 When the Conversion report has the `{temp,psal,pres}_dm_{r,a,d}` columns, the
@@ -209,25 +212,29 @@ ctddump report summary nrt_bo_bo --report-dir report --out-dir output \
   -o summary/nrt_bo_bo.html
 ```
 
-The **Drop upcasts** stage gives, beside the stage counts, the settings and
-counts of the [upcast check](./markpres.md#full-casts-mark-the-upcast) in the
-cleaned data (after the QC and region filters), a breakdown by case
-(casts, records, and levels kept and dropped), the 10 casts that lost the most
-levels (file, records, time, and pressure kept, for checking by hand), and the
-10 platforms with the most levels dropped.
+The **Mark passes** stage gives, beside the stage counts, the profiles by mark
+(down, up, mixed, and the mixed profiles by test), the 10 platforms with the
+most mixed profiles, the settings and counts of the
+[upcast check](./markpres.md#full-casts-mark-the-upcast) in the cleaned data
+(after the QC and region filters), with whether the upcasts were kept apart or
+dropped, a breakdown by case (casts, records, and downcast and upcast levels),
+the 10 casts with the largest upcasts (file, records, time, and the downcast's
+pressure range, for checking by hand), and the 10 platforms with the most
+upcast levels.
 
 ## `report upcast`
 
 One page on the full down-and-up casts of several products, from the files
-under `<report-dir>/clean/droppres/` (the casts dropped from the cleaned data)
-and `<report-dir>/convert/upcast/` (`markpres`'s, over whole files). Each
+under `<report-dir>/clean/markpass/` (the casts in the cleaned data, and
+whether their upcasts were kept apart or dropped; `clean/droppres/` for a tree
+from 0.38 to 0.40) and `<report-dir>/convert/upcast/` (`markpres`'s, over whole files). Each
 product is given as a stem, optionally
 with a label (`nrt_mo_gl="Mediterranean GL"`); a product without reports is left
 out, and so is any section whose files are absent.
 
 | Section | Source file(s) |
 |---------|----------------|
-| By product | `clean/droppres/<stem>.summary.tsv` of each product, with a total row; the settings from `convert/upcast/<stem>.summary.tsv` |
+| By product | `clean/markpass/<stem>.casts.summary.tsv` of each product (or `clean/droppres/<stem>.summary.tsv`), with a total row; the settings from `convert/upcast/<stem>.summary.tsv` |
 | Direction marks | `convert/upcast/<stem>.direction.tsv` of each product: records by mark, and the `A` records stored going down and `D` records stored going up, with their shares. No total row: products that share source files (the global NRT files in every region they visit) count those records in each |
 | Settings | `convert/upcast/sweep/L<levels>_R<rise>_D<dbar>/<stem>.summary.tsv`: the counts over whole files at the defaults and with one setting changed at a time, written by `convert_data.sh sweep`, with how far the split count moves |
 | Casts to check | `convert/upcast/check.tsv` (or `--check TSV`), looked up in each product's `convert/upcast/<stem>.profiles.tsv` |

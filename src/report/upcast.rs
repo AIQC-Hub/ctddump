@@ -2,9 +2,11 @@
 //!
 //! Reads, for every stem given:
 //!
-//! - `<report_dir>/clean/droppres/<stem>.summary.tsv`, written by
-//!   `droppres --report`: the casts dropped from the cleaned data (inside the
-//!   region box, after QC);
+//! - `<report_dir>/clean/markpass/<stem>.casts.summary.tsv`, written by
+//!   `markpass --report`: the casts in the cleaned data (inside the region box,
+//!   after QC), with `<stem>.summary.tsv` there saying whether their upcasts
+//!   were kept apart or dropped (a 0.38 to 0.40 tree has
+//!   `clean/droppres/<stem>.summary.tsv`: dropped);
 //! - under `<report_dir>/convert/upcast/`, written by `markpres --upcast-report`
 //!   over whole files: `<stem>.summary.tsv` for the settings, `<stem>.profiles.tsv`
 //!   for the casts to check, and `sweep/L<levels>_R<rise>_D<dbar>/<stem>.summary.tsv`,
@@ -45,13 +47,15 @@ pub struct Opts<'a> {
 }
 
 const DESC_PRODUCTS: &str = "Full CTD casts in the cleaned data of every product: found in the \
-    source order of each file before the merge sorted it by pressure (`markpres`), and dropped after \
-    the QC and region filters (`droppres`), so the counts are those of the data that is kept. The \
-    downcast is kept and the upcast dropped: the levels after the deepest one for a cast in one \
-    record, the upcast records for a cast split over records of the same file, platform, time and \
-    position. Groups of upcast records only are kept and sorted, since they are the only copy, and so \
-    is a whole cast whose temperature or salinity has valid values only in the upcast. Each \
-    product's own page breaks these down further.";
+    source order of each file before the merge sorted it by pressure (`markpres`), and counted after \
+    the QC and region filters (`markpass`), so the counts are those of the data that is kept. The \
+    upcast is kept apart from the downcast, as a profile of its own, or dropped when the pipeline asks \
+    for it: the levels after the deepest one for a cast in one record, the upcast records for a cast \
+    split over records of the same file, platform, time and position, and the A records of a cast \
+    whose records the pressures cannot tell apart but the direction marks can. Groups of upcast \
+    records only are kept as upcasts, and a cast is kept whole (and marked mixed) when one of its \
+    passes would be left without the temperature or salinity the other has. Each product's own page \
+    breaks these down further.";
 
 const DESC_SWEEP: &str = "The counts over whole files, before the region and QC filters, at the \
     defaults and with one setting changed at a time. \
@@ -119,7 +123,7 @@ fn first(t: &Tsv, name: &str) -> String {
 pub fn run(o: Opts) -> Result<(), Box<dyn Error>> {
     let dir = upcast_dir(o.report_dir);
     let mut sections = Vec::new();
-    sections.extend(products_section(&o.report_dir.join("clean/droppres"), &dir, o.stems)?);
+    sections.extend(products_section(o.report_dir, &dir, o.stems)?);
     sections.extend(direction_section(&dir, o.stems)?);
     sections.extend(sweep_section(&dir, o.stems)?);
     let default_check = dir.join("check.tsv");
@@ -150,10 +154,10 @@ const COUNT_COLS: [&str; 8] = [
 /// The counts that sum across products (all but platforms and files).
 const N_SUMMED: usize = 6;
 
-/// The counts from droppres's summaries (`drop_dir`), the settings from
-/// markpres's (`mark_dir`).
+/// The counts from markpass's cast summaries (or droppres's, 0.38 to 0.40),
+/// the settings from markpres's (`mark_dir`).
 fn products_section(
-    drop_dir: &Path,
+    report_dir: &Path,
     mark_dir: &Path,
     stems: &[(String, String)],
 ) -> Result<Option<Section>, Box<dyn Error>> {
@@ -162,17 +166,27 @@ fn products_section(
     let mut totals = [0u64; COUNT_COLS.len()];
     let mut settings = std::collections::BTreeSet::new();
     for (stem, label) in stems {
-        let path = drop_dir.join(format!("{stem}.summary.tsv"));
+        let new = report_dir.join("clean/markpass").join(format!("{stem}.casts.summary.tsv"));
+        let old = report_dir.join("clean/droppres").join(format!("{stem}.summary.tsv"));
+        let path = if new.exists() { new } else { old };
         if !path.exists() {
             continue;
         }
+        // What markpass did with the upcasts (none said: dropped, as droppres).
+        let marks = report_dir.join("clean/markpass").join(format!("{stem}.summary.tsv"));
+        let action = if marks.exists() { first(&Tsv::read(&marks)?, "upcast") } else { "drop".to_string() };
         let t = Tsv::read(&path)?;
         let marked = mark_dir.join(format!("{stem}.summary.tsv"));
         let m = if marked.exists() { Some(Tsv::read(&marked)?) } else { None };
         let mset = |name: &str| m.as_ref().map(|m| first(m, name)).unwrap_or_default();
         let mode = mset("upcast");
         settings.insert((mode.clone(), mset("min_upcast_levels"), mset("min_upcast_rise"), mset("min_upcast_dbar")));
-        let mut row = vec![label.clone(), if mode == "keep" { "kept".into() } else { "dropped".into() }];
+        let done = match (mode.as_str(), action.as_str()) {
+            ("keep", _) => "not looked for",
+            (_, "keep") => "kept apart",
+            _ => "dropped",
+        };
+        let mut row = vec![label.clone(), done.to_string()];
         for (i, c) in COUNT_COLS.iter().enumerate() {
             let n = t.sum_u64(c);
             totals[i] += n;
@@ -197,7 +211,7 @@ fn products_section(
         if mode.is_empty() {
             "Settings: not known (no markpres summary under convert/upcast/).".to_string()
         } else if mode == "keep" {
-            "Settings: upcasts kept (`--upcast keep`).".to_string()
+            "Settings: casts not looked for (`markpres --upcast keep`).".to_string()
         } else {
             format!(
                 "Settings: at least {l} levels per pass, rising at least {r} of the record's pressure range \
@@ -222,8 +236,8 @@ fn products_section(
                 "Split",
                 "Upcast only",
                 "Kept whole",
-                "Records dropped",
-                "Levels dropped",
+                "Upcast records",
+                "Upcast levels",
                 "Platforms",
                 "Files",
             ]),
@@ -235,8 +249,9 @@ fn products_section(
 const DESC_DIRECTION: &str = "The direction mark of every source record (`DIRECTION`: A ascending, \
     D descending, U unknown), over whole files before the QC and region filters. A mark disagrees \
     with the stored pressures when an A record is stored going down (its last pressure deeper than \
-    its first) or a D record going up. The marks are reported only: which pass of a full cast is kept \
-    is decided from the pressures. Products that share source files (the global NRT files feed \
+    its first) or a D record going up. The pressures decide which records form a cast's upcast; the \
+    marks decide only where the pressures cannot, splitting a group of D and A records stored the \
+    same way. Products that share source files (the global NRT files feed \
     every region they visit) count those records in each, so the rows are not summed.";
 
 /// One row per product with a `direction.tsv`: records by mark, and the marks
@@ -360,8 +375,8 @@ fn sweep_section(dir: &Path, stems: &[(String, String)]) -> Result<Option<Sectio
                 "Split",
                 "Upcast only",
                 "Kept whole",
-                "Records dropped",
-                "Levels dropped",
+                "Upcast records",
+                "Upcast levels",
             ]),
             rows,
         });

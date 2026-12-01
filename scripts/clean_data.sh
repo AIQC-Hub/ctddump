@@ -6,20 +6,23 @@
 #
 #   dropqc    Drop profiles flagged bad in time_qc / position_qc.
 #   filter    Keep profiles inside the region's bounding box(es).
-#   droppres  Drop the upcast levels of full casts (marked by convert_data.sh's
-#             markpres), and count them.
+#   markpass  Mark every profile down, up or mixed (cast_pass, mixed_by), from
+#             convert_data.sh's markpres marks and two tests on the sorted
+#             profile, and count the full casts. The upcasts markpres separated
+#             are kept as profiles of their own (--upcast drop drops them).
 #   dropna    Drop profiles that are all-NA in temp, psal, or pres.
 #   report    Summarise each stage's Parquet output as TSV.
 #
 # dropqc, filter and dropna drop whole profiles, so their order among
-# themselves does not change the result. droppres runs after dropqc and filter,
+# themselves does not change the result. markpass runs after dropqc and filter,
 # so its counts are those of the data that is kept, and before dropna, which
-# must judge a profile without its upcast.
+# (with --upcast drop) must judge a profile without its upcast.
 #
 # The stages chain through sub-directories of $OUT/clean:
-#   $OUT/convert -> clean/dropqc -> clean/filter -> clean/droppres -> clean/dropna
-# and a summary of each stage lands in $REPORT/clean/<stage>/, with the casts
-# droppres counted in $REPORT/clean/droppres/<stem>.{summary,profiles,platforms}.tsv
+#   $OUT/convert -> clean/dropqc -> clean/filter -> clean/markpass -> clean/dropna
+# and a summary of each stage lands in $REPORT/clean/<stage>/, with the marks
+# in $REPORT/clean/markpass/<stem>.{summary,profiles,platforms}.tsv and the
+# casts markpass counted in $REPORT/clean/markpass/<stem>.casts.{summary,profiles,platforms}.tsv
 # (convert_data.sh writes to $REPORT/convert/ and $REPORT/header/).
 #
 # Usage:
@@ -28,10 +31,10 @@
 # Commands:
 #   dropqc      Drop bad-QC profiles.
 #   filter      Keep profiles inside the region bounding box(es).
-#   droppres    Drop the marked upcast levels.
+#   markpass    Mark the profiles (droppres is accepted as another name).
 #   dropna      Drop all-NA profiles.
 #   report      Summarise the cleaned Parquet outputs as TSV.
-#   all         dropqc, filter, droppres, dropna, each with its report.  (default)
+#   all         dropqc, filter, markpass, dropna, each with its report.  (default)
 #   help        Show this help.
 #
 # Regions:  arctic  baltic  mediterranean   (default: all three; "all" also works)
@@ -40,6 +43,9 @@
 #   -o, --out DIR   root for the convert_data.sh outputs and the cleaned
 #                   outputs (default: output)
 #   -r, --report DIR  root for the summary reports (default: report)
+#   --upcast MODE   markpass: keep the upcasts of full casts as profiles of
+#                   their own (keep), or drop them as ctddump 0.38 to 0.40 did
+#                   (drop)   (default: keep)
 #   --chunk-rows N  streaming chunk size in rows for ctddump; lower uses less
 #                   memory but writes more Parquet row groups. Exported as
 #                   CTDDUMP_CHUNK_ROWS   (default: ctddump's built-in 1,000,000)
@@ -71,6 +77,7 @@ ASSUME_YES=0
 PARALLEL=file   # file | region | none
 TIMING=0        # 1 → wrap each ctddump step in GNU time (--time)
 TIME_LOG=       # non-empty → write timing lines here, not to stderr (--time-log)
+UPCAST=keep     # markpass --upcast: keep | drop
 
 # ---- Parse options -------------------------------------------------------
 # Options may appear anywhere; the remaining words are the command and regions.
@@ -81,6 +88,8 @@ while [[ $# -gt 0 ]]; do
     --out=*)      OUT="${1#*=}"; shift ;;
     -r|--report)  REPORT="${2:?--report requires a directory}"; shift 2 ;;
     --report=*)   REPORT="${1#*=}"; shift ;;
+    --upcast)     UPCAST="${2:?--upcast requires keep or drop}"; shift 2 ;;
+    --upcast=*)   UPCAST="${1#*=}"; shift ;;
     --chunk-rows) CHUNK_ROWS="${2:?--chunk-rows requires a value}"; shift 2 ;;
     --chunk-rows=*) CHUNK_ROWS="${1#*=}"; shift ;;
     --by-region)  PARALLEL=region; shift ;;
@@ -95,6 +104,11 @@ while [[ $# -gt 0 ]]; do
     *)            ARGS+=("$1"); shift ;;
   esac
 done
+
+case "$UPCAST" in
+  keep|drop) ;;
+  *) echo "Unknown --upcast mode: $UPCAST (keep or drop)" >&2; exit 1 ;;
+esac
 
 # A --chunk-rows value is passed to every ctddump child process via the env var
 # it reads (CTDDUMP_CHUNK_ROWS); leaving it unset keeps ctddump's built-in default.
@@ -140,12 +154,12 @@ fi
 SRC_DIR="$OUT/convert"          # convert_data.sh merged Parquet (input)
 QC_DIR="$OUT/clean/dropqc"
 FILTER_DIR="$OUT/clean/filter"
-UP_DIR="$OUT/clean/droppres"
+UP_DIR="$OUT/clean/markpass"
 NA_DIR="$OUT/clean/dropna"      # final cleaned data
 # Each stage's report mirrors its data dir under $REPORT/clean/.
 REPORT_QC_DIR="$REPORT/clean/dropqc"
 REPORT_FILTER_DIR="$REPORT/clean/filter"
-REPORT_UP_DIR="$REPORT/clean/droppres"
+REPORT_UP_DIR="$REPORT/clean/markpass"
 REPORT_NA_DIR="$REPORT/clean/dropna"
 
 REGIONS=(arctic baltic mediterranean)
@@ -228,6 +242,7 @@ show_config() {  # <cmd> <region...>
     echo "  out     : $OUT"
     echo "  report  : $REPORT"
     echo "  chunk   : ${CHUNK_ROWS:-default}"
+    echo "  upcast  : $UPCAST (markpass)"
     echo "  mode    : $mode"
     echo "  timing  : $timing_desc"
     echo "Run with -h/--help to see all options."
@@ -290,10 +305,12 @@ do_filter() {  # <region> <stem>
   "filter_box_$1" "$QC_DIR/$2.parquet" "$FILTER_DIR/$2.parquet" "$2"
 }
 
-do_droppres() {  # <region> <stem> -- also writes the casts it dropped
-  [[ -f "$FILTER_DIR/$2.parquet" ]] || { log "skip droppres $2 (missing input)"; return 0; }
-  mkdir -p "$UP_DIR" "$REPORT_UP_DIR"; log "droppres $2 (casts: $REPORT_UP_DIR/$2.*.tsv)"
-  measure "droppres $2" ctddump droppres --report "$REPORT_UP_DIR/$2" \
+do_markpass() {  # <region> <stem> -- also writes the marks and the casts
+  [[ -f "$FILTER_DIR/$2.parquet" ]] || { log "skip markpass $2 (missing input)"; return 0; }
+  mkdir -p "$UP_DIR" "$REPORT_UP_DIR"
+  log "markpass $2 (--upcast $UPCAST; marks: $REPORT_UP_DIR/$2.*.tsv, casts: $REPORT_UP_DIR/$2.casts.*.tsv)"
+  measure "markpass $2" ctddump markpass --upcast "$UPCAST" \
+    --pass-report "$REPORT_UP_DIR/$2" --report "$REPORT_UP_DIR/$2.casts" \
     "$FILTER_DIR/$2.parquet" "$UP_DIR/$2.parquet"
 }
 
@@ -315,10 +332,10 @@ do_report_filter() {  # <region> <stem>
   measure "report filter $2" ctddump report parquet --level platform "$FILTER_DIR/$2.parquet" "$REPORT_FILTER_DIR/$2.parquet.tsv"
 }
 
-do_report_droppres() {  # <region> <stem>
-  [[ -f "$UP_DIR/$2.parquet" ]] || { log "skip report (droppres) $2 (missing input)"; return 0; }
-  mkdir -p "$REPORT_UP_DIR"; log "report (droppres) $2"
-  measure "report droppres $2" ctddump report parquet --level platform "$UP_DIR/$2.parquet" "$REPORT_UP_DIR/$2.parquet.tsv"
+do_report_markpass() {  # <region> <stem>
+  [[ -f "$UP_DIR/$2.parquet" ]] || { log "skip report (markpass) $2 (missing input)"; return 0; }
+  mkdir -p "$REPORT_UP_DIR"; log "report (markpass) $2"
+  measure "report markpass $2" ctddump report parquet --level platform "$UP_DIR/$2.parquet" "$REPORT_UP_DIR/$2.parquet.tsv"
 }
 
 do_report_dropna() {  # <region> <stem>
@@ -331,11 +348,11 @@ do_report_dropna() {  # <region> <stem>
 do_report() {  # <region> <stem>
   [[ -d "$QC_DIR" ]]     && do_report_dropqc "$1" "$2"
   [[ -d "$FILTER_DIR" ]] && do_report_filter "$1" "$2"
-  [[ -d "$UP_DIR" ]]     && do_report_droppres "$1" "$2"
+  [[ -d "$UP_DIR" ]]     && do_report_markpass "$1" "$2"
   [[ -d "$NA_DIR" ]]     && do_report_dropna "$1" "$2"
 }
 
-# Run <cmd> for one file. For `all` the steps chain dropqc -> filter -> droppres
+# Run <cmd> for one file. For `all` the steps chain dropqc -> filter -> markpass
 # -> dropna on that file (each stage reads the previous stage's output),
 # reporting each stage as it completes.
 run_file() {  # <cmd> <region> <stem>
@@ -343,12 +360,12 @@ run_file() {  # <cmd> <region> <stem>
   case "$cmd" in
     dropqc)   do_dropqc "$r" "$s" ;;
     filter)   do_filter "$r" "$s" ;;
-    droppres) do_droppres "$r" "$s" ;;
+    markpass|droppres) do_markpass "$r" "$s" ;;
     dropna)   do_dropna "$r" "$s" ;;
     report)   do_report "$r" "$s" ;;
     all)      do_dropqc "$r" "$s";   do_report_dropqc "$r" "$s"
               do_filter "$r" "$s";   do_report_filter "$r" "$s"
-              do_droppres "$r" "$s"; do_report_droppres "$r" "$s"
+              do_markpass "$r" "$s"; do_report_markpass "$r" "$s"
               do_dropna "$r" "$s";   do_report_dropna "$r" "$s" ;;
   esac
 }
@@ -424,7 +441,7 @@ main() {
 
   case "$cmd" in
     -h|--help|help) usage; return 0 ;;
-    dropqc|filter|droppres|dropna|report|all) ;;
+    dropqc|filter|markpass|droppres|dropna|report|all) ;;
     *) echo "Unknown command: $cmd" >&2; usage; return 1 ;;
   esac
 
