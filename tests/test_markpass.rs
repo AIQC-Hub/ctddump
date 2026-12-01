@@ -301,6 +301,47 @@ fn repeats_and_zigzags_mark_merged_profiles() {
 }
 
 #[test]
+fn repeats_do_not_mark_an_upcast_unless_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let merged = dir.path().join("merged.parquet");
+    // A climb sampled densely: every pressure twice, the temperature falling
+    // smoothly (as the glider upcasts FMCY and FGTO). Test 2 counts 100 of 200
+    // levels; test 3 sees no zigzag.
+    let dense = || {
+        let p: Vec<f32> = (0..200).map(|i| (i / 2) as f32 + 1.0).collect();
+        let t: Vec<f32> = (0..200).map(|i| 15.0 - i as f32 * 0.02).collect();
+        let s: Vec<f32> = p.iter().map(|p| 37.0 + p / 300.0).collect();
+        (p, t, s)
+    };
+    let ((p1, t1, s1), (p2, t2, s2)) = (dense(), dense());
+    write_merged(&merged, &[("A", 1, p1, t1, s1), ("A", 2, p2, t2, s2)]);
+    // Profile 1 a downcast, profile 2 an upcast.
+    let mut df = read(&merged);
+    let pass: Vec<&str> = df.column("profile_no").unwrap().u32().unwrap().into_iter()
+        .map(|n| if n == Some(2) { "up" } else { "down" }).collect();
+    df.with_column(Series::new("src_pass".into(), pass)).unwrap();
+    ParquetWriter::new(std::fs::File::create(&merged).unwrap()).finish(&mut df).unwrap();
+
+    let out = dir.path().join("out.parquet");
+    let rep = dir.path().join("rep/test");
+    dispatch(&["markpass", "--pass-report", rep.to_str().unwrap(), merged.to_str().unwrap(), out.to_str().unwrap()]);
+    let df = read(&out);
+    assert_eq!(marks(&df, "A", T0 + 3_600_000), [m("mixed", "repeat", 200)]);
+    assert_eq!(marks(&df, "A", T0 + 7_200_000), [m("up", "", 200)]);
+    // The upcast is still listed, with its repeats.
+    let pr = tsv_rows(&with(&rep, ".profiles.tsv"));
+    let up: Vec<_> = pr.iter().filter(|r| r["cast_pass"] == "up").collect();
+    assert_eq!((up.len(), up[0]["n_repeat"].as_str()), (1, "100"));
+    let s = &tsv_rows(&with(&rep, ".summary.tsv"))[0];
+    assert_eq!((s["repeat_up"].as_str(), s["n_up"].as_str(), s["n_repeat"].as_str()), ("false", "1", "1"));
+
+    // --repeat-up runs the test on upcasts too.
+    let out2 = dir.path().join("out2.parquet");
+    dispatch(&["markpass", "--repeat-up", merged.to_str().unwrap(), out2.to_str().unwrap()]);
+    assert_eq!(marks(&read(&out2), "A", T0 + 7_200_000), [m("mixed", "repeat", 200)]);
+}
+
+#[test]
 fn markpass_refuses_marked_or_scattered_input() {
     let dir = tempfile::tempdir().unwrap();
     let merged = dir.path().join("merged.parquet");

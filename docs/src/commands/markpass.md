@@ -41,7 +41,7 @@ so nothing is re-sorted or split here.
 | Test | Where | Rule |
 |------|-------|------|
 | `stored` | `markpres`, on each record's stored order | The pressures are cut at every turn where they go back by at least `max(0.5 × range, 5 dbar)`; a stretch between turns is a pass when it has at least 5 levels (`markpres`'s `--min-upcast-rise`, `--min-upcast-dbar`, `--min-upcast-levels`). Two or more passes mark the record, except a downcast followed by an upcast, which is a full cast that `markpres` separates. Also a cast kept whole (see below). |
-| `repeat` | here, on the sorted profile | A level whose pressure equals the previous level's and whose temperature differs from it by at least 0.01 °C. Marked when such levels are at least 10% of the levels with a temperature, and at least 5. |
+| `repeat` | here, on the sorted profile | A level whose pressure equals the previous level's and whose temperature differs from it by at least 0.01 °C. Marked when such levels are at least 10% of the levels with a temperature, and at least 5. Not run on `up` profiles (see below). |
 | `zigzag` | here, on the sorted profile | Two passes on different pressure levels, sorted together: each level sits off the pressure interpolation between its neighbours, by turns on either side. A run of such levels (offset at least 0.02, and at least twice the data's resolution, and not a ripple on a steep gradient) whose offsets alternate in sign, at least 10 levels long, and smooth within each pass (the median offset against the levels two away at most 0.5 of the median offset): marked. Run on temperature and on salinity apart. |
 
 The `zigzag` test cannot see passes closer than 0.02 apart, nor data at 0.1 °C
@@ -52,11 +52,22 @@ of real profiles stored in order, and never a smooth profile merged with
 itself. The tests take the levels with a finite pressure and a finite value of
 the variable, in row order, which the merge sorted by pressure.
 
+The `repeat` test is not run on `up` profiles: an upcast is one stored pass,
+which the `stored` test has already looked at, and gliders sample their climbs
+so densely that neighbouring levels share a pressure. On the 2026 data, the
+upcasts of the Mediterranean gliders FMCY, FGTO and FNCM (about 1,300 per
+product) have levels 0.2 to 0.3 dbar apart against 0.7 to 0.8 on their dives,
+with pressures stored to 0.1 dbar: 15 to 19% of their levels repeat a
+pressure, against 1 to 2% on their dives, with the same temperature
+differences (0.02 °C). `--repeat-up` runs the test on them too. `zigzag` runs
+on every profile.
+
 | Option | Default | Test |
 |--------|---------|------|
 | `--repeat-min-share` | `0.1` | `repeat`: share of the levels |
 | `--repeat-min-levels` | `5` | `repeat`: levels |
 | `--repeat-min-diff` | `0.01` | `repeat`: temperature difference, °C |
+| `--repeat-up` | off | `repeat`: run on `up` profiles too |
 | `--zigzag-min-offset` | `0.02` | `zigzag`: offset `a`, for temperature and salinity alike |
 | `--zigzag-min-run` | `10` | `zigzag`: levels in a run `m` |
 | `--zigzag-max-smoothness` | `0.5` | `zigzag`: smoothness `c` |
@@ -111,9 +122,9 @@ With `--pass-report <PREFIX>`, the marks:
 
 | File | Content |
 |------|---------|
-| `<PREFIX>.summary.tsv` | One row: the mode and the test settings, then `n_profiles`, `n_down`, `n_up`, `n_mixed`, `n_stored`, `n_repeat`, `n_zigzag` (profiles each test found; a profile can count under several) and `n_platforms`. |
+| `<PREFIX>.summary.tsv` | One row: the mode and the test settings (`repeat_up` is `true` with `--repeat-up`), then `n_profiles`, `n_down`, `n_up`, `n_mixed`, `n_stored`, `n_repeat`, `n_zigzag` (profiles each test found; a profile can count under several) and `n_platforms`. |
 | `<PREFIX>.platforms.tsv` | The same counts by platform. |
-| `<PREFIX>.profiles.tsv` | One row per `up` or `mixed` profile: `platform_code`, `profile_no`, `profile_timestamp`, `longitude`, `latitude`, `cast_pass`, `mixed_by`, `n_obs`, `pres_min`, `pres_max`, `filename` and `src_profile_no` (its source files and records), `direction` (the records' marks), `n_temp` and `n_repeat` (test 2), and for test 3 per variable the run length and its smoothness (`zigzag_temp_run`, `zigzag_temp_smoothness`, `zigzag_psal_run`, `zigzag_psal_smoothness`: the longest qualifying run, else the longest run). |
+| `<PREFIX>.profiles.tsv` | One row per `up` or `mixed` profile: `platform_code`, `profile_no`, `profile_timestamp`, `longitude`, `latitude`, `cast_pass`, `mixed_by`, `n_obs`, `pres_min`, `pres_max`, `filename` and `src_profile_no` (its source files and records), `direction` (the records' marks), `n_temp` and `n_repeat` (test 2; counted on `up` profiles too), and for test 3 per variable the run length and its smoothness (`zigzag_temp_run`, `zigzag_temp_smoothness`, `zigzag_psal_run`, `zigzag_psal_smoothness`: the longest qualifying run, else the longest run). |
 
 `profile_no` is the merged file's, which `dropna`, `markdup` and `dedup` keep;
 since a downcast and its upcast share platform, time and position, a profile

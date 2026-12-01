@@ -975,6 +975,10 @@ pub struct MarkpassTests {
     /// Repeated pressures: smallest temperature difference, in degrees C
     #[arg(long, value_name = "DEGC", default_value_t = crate::passes::DEFAULT_REPEAT_MIN_DIFF)]
     pub repeat_min_diff: f64,
+    /// Repeated pressures: run the test on `up` profiles too (one upcast is one
+    /// stored pass, and densely sampled climbs share pressures)
+    #[arg(long)]
+    pub repeat_up: bool,
     /// Interleaved passes: smallest offset of a level from its neighbours (a),
     /// for temperature and salinity alike
     #[arg(long, value_name = "VALUE", default_value_t = crate::passes::DEFAULT_ZIGZAG_MIN_OFFSET)]
@@ -993,6 +997,7 @@ impl MarkpassTests {
             min_share: self.repeat_min_share,
             min_levels: self.repeat_min_levels,
             min_diff: self.repeat_min_diff,
+            up: self.repeat_up,
         }
     }
 

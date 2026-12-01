@@ -13,7 +13,10 @@
 //! - **Test 2, `repeat`** ([`repeats`]): after the sort, a level whose
 //!   pressure equals the previous level's and whose temperature differs from it
 //!   by at least `min_diff`. Marked when such levels are at least `min_share` of
-//!   the levels with a finite temperature and at least `min_levels`.
+//!   the levels with a finite temperature and at least `min_levels`. Not run
+//!   on `up` profiles unless `up` is set: one upcast is one stored pass that
+//!   test 1 has seen, and gliders sample their climbs so densely (steps of
+//!   0.2 dbar against a 0.1 dbar resolution) that neighbours share a pressure.
 //! - **Test 3, `zigzag`** ([`zigzag`]): after the sort, two passes on different
 //!   pressure levels alternate, so each level sits off the line between its two
 //!   neighbours, by turns on either side, while each pass on its own is smooth.
@@ -152,6 +155,8 @@ pub struct RepeatConfig {
     pub min_levels: usize,
     /// Smallest temperature difference from the previous level, in °C.
     pub min_diff: f64,
+    /// Run the test on `up` profiles too (off by default).
+    pub up: bool,
 }
 
 pub const DEFAULT_REPEAT_MIN_SHARE: f64 = 0.1;
@@ -164,6 +169,7 @@ impl Default for RepeatConfig {
             min_share: DEFAULT_REPEAT_MIN_SHARE,
             min_levels: DEFAULT_REPEAT_MIN_LEVELS,
             min_diff: DEFAULT_REPEAT_MIN_DIFF,
+            up: false,
         }
     }
 }

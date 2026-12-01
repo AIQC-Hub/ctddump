@@ -182,8 +182,10 @@ fn finish(
     if a.stored {
         m |= BY_STORED;
     }
+    // n_repeat is reported for every profile; an up profile is marked by it
+    // only with `repeat.up` (see the passes module docs).
     let n_repeat = passes::repeats(&a.temp.0, &a.temp.1, &opts.repeat);
-    if passes::repeat_marked(n_repeat, a.temp.1.len(), &opts.repeat) {
+    if (opts.repeat.up || !a.all_up) && passes::repeat_marked(n_repeat, a.temp.1.len(), &opts.repeat) {
         m |= BY_REPEAT;
     }
     let zz = |(p, x): &(Vec<f64>, Vec<f64>)| passes::zigzag(x, p, passes::resolution(x), &opts.zigzag);
@@ -606,16 +608,18 @@ fn write_pass_reports(
     let mut f = upcast::create(&upcast::with_suffix(prefix, ".summary.tsv"))?;
     writeln!(
         f,
-        "upcast\trepeat_min_share\trepeat_min_levels\trepeat_min_diff\tzigzag_min_offset\tzigzag_min_run\t\
-         zigzag_max_smoothness\tn_profiles\tn_down\tn_up\tn_mixed\tn_stored\tn_repeat\tn_zigzag\tn_platforms"
+        "upcast\trepeat_min_share\trepeat_min_levels\trepeat_min_diff\trepeat_up\tzigzag_min_offset\t\
+         zigzag_min_run\tzigzag_max_smoothness\tn_profiles\tn_down\tn_up\tn_mixed\tn_stored\tn_repeat\tn_zigzag\t\
+         n_platforms"
     )?;
     writeln!(
         f,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         opts.upcast.as_str(),
         r.min_share,
         r.min_levels,
         r.min_diff,
+        r.up,
         z.min_offset,
         z.min_run,
         z.max_smoothness,
