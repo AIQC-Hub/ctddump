@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-02
+
 ### Added
 - Every profile is marked as a downcast, an upcast, or mixed (two or more passes of a cast in one profile), and nothing beyond the 0.37 filters is dropped by default. The cleaned and de-duplicated files gain two columns after `direction`: `cast_pass` (`down`, `up` or `mixed`, the same on every row of a profile) and `mixed_by` (for `mixed`, the tests that found it: `stored`, `repeat`, `zigzag`, joined by `+`). Mixed profiles are kept whole and only marked: sorting them by pressure does not make a valid profile
   - `markpass` command (in `droppres`'s place in the pipeline, after `dropqc` and `filter`, before `dropna`): marks the profiles and removes `markpres`'s columns. `--upcast keep` (default) keeps the upcasts `markpres` separated as `up` profiles; `--upcast drop` drops them as 0.38 to 0.40 did. `--pass-report PREFIX` writes the marks (`.summary.tsv`, `.platforms.tsv`, and `.profiles.tsv` for every up and mixed profile with the tests' measures); `--report PREFIX` writes the cast counts `droppres --report` wrote
@@ -456,7 +458,8 @@
 
 Initial import.
 
-[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.40.0...HEAD
+[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.41.0...HEAD
+[0.41.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.37.2...v0.38.0
