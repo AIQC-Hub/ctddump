@@ -989,6 +989,44 @@ pub struct MarkpassTests {
     /// Interleaved passes: largest smoothness of a run (c)
     #[arg(long, value_name = "RATIO", default_value_t = crate::passes::DEFAULT_ZIGZAG_MAX_SMOOTHNESS)]
     pub zigzag_max_smoothness: f64,
+    /// Two branches: levels in the running window (a line in pressure and the
+    /// midpoint of the offsets from it) that splits the upper and lower branch
+    #[arg(long, value_name = "N", default_value_t = crate::passes::DEFAULT_BRANCHES_TREND_LEVELS)]
+    pub branches_trend_levels: usize,
+    /// Two branches: levels in a window the branches are measured over
+    #[arg(long, value_name = "N", default_value_t = crate::passes::DEFAULT_BRANCHES_WINDOW)]
+    pub branches_window: usize,
+    /// Two branches: levels between the starts of two windows
+    #[arg(long, value_name = "N", default_value_t = crate::passes::DEFAULT_BRANCHES_STEP)]
+    pub branches_step: usize,
+    /// Two branches: fewest levels (with a value) for the test to run
+    #[arg(long, value_name = "N", default_value_t = crate::passes::DEFAULT_BRANCHES_MIN_LEVELS)]
+    pub branches_min_levels: usize,
+    /// Two branches: smallest separation of the branches (at least twice the
+    /// data's resolution), for temperature and salinity alike
+    #[arg(long, value_name = "VALUE", default_value_t = crate::passes::DEFAULT_BRANCHES_MIN_SEP)]
+    pub branches_min_sep: f64,
+    /// Two branches: largest roughness of the branches over their separation
+    #[arg(long, value_name = "RATIO", default_value_t = crate::passes::DEFAULT_BRANCHES_MAX_RATIO)]
+    pub branches_max_ratio: f64,
+    /// Two branches: smallest share of steps that change branch
+    #[arg(long, value_name = "FRACTION", default_value_t = crate::passes::DEFAULT_BRANCHES_MIN_SWITCH)]
+    pub branches_min_switch: f64,
+    /// Dense passes: smallest density (distinct pressures per dbar) over the
+    /// platform's median
+    #[arg(long, value_name = "RATIO", default_value_t = crate::passes::DEFAULT_DENSE_MIN_RATIO)]
+    pub dense_min_ratio: f64,
+    /// Dense passes: smallest irregularity of the pressure steps (median
+    /// coefficient of variation over windows of 20 steps)
+    #[arg(long, value_name = "CV", default_value_t = crate::passes::DEFAULT_DENSE_MIN_IRREGULARITY)]
+    pub dense_min_irregularity: f64,
+    /// Dense passes: fewest distinct pressures for a profile to be tested
+    #[arg(long, value_name = "N", default_value_t = crate::passes::DEFAULT_DENSE_MIN_LEVELS)]
+    pub dense_min_levels: usize,
+    /// Dense passes: fewest down profiles of a platform in its median density
+    /// (the test is skipped on platforms with fewer)
+    #[arg(long, value_name = "N", default_value_t = crate::passes::DEFAULT_DENSE_MIN_PROFILES)]
+    pub dense_min_profiles: usize,
 }
 
 impl MarkpassTests {
@@ -998,6 +1036,27 @@ impl MarkpassTests {
             min_levels: self.repeat_min_levels,
             min_diff: self.repeat_min_diff,
             up: self.repeat_up,
+        }
+    }
+
+    pub fn branches(&self) -> crate::passes::BranchConfig {
+        crate::passes::BranchConfig {
+            trend_levels: self.branches_trend_levels,
+            window: self.branches_window,
+            step: self.branches_step,
+            min_levels: self.branches_min_levels,
+            min_sep: self.branches_min_sep,
+            max_ratio: self.branches_max_ratio,
+            min_switch: self.branches_min_switch,
+        }
+    }
+
+    pub fn dense(&self) -> crate::passes::DenseConfig {
+        crate::passes::DenseConfig {
+            min_ratio: self.dense_min_ratio,
+            min_irregularity: self.dense_min_irregularity,
+            min_levels: self.dense_min_levels,
+            min_profiles: self.dense_min_profiles,
         }
     }
 

@@ -35,6 +35,7 @@
 //! prose is generic and applies to every region and dataset.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::error::Error;
@@ -92,6 +93,7 @@ struct StemPaths {
     checkpres_platforms: PathBuf, // report/convert/checkpres/<stem>.platforms.tsv
     upcast_settings: PathBuf, // report/convert/upcast/<stem>.summary.tsv (markpres)
     direction: PathBuf,   // report/convert/upcast/<stem>.direction.tsv (markpres)
+    direction_files: PathBuf, // report/convert/upcast/<stem>.direction_files.tsv (markpres, 0.42 on)
     upcast: PathBuf,      // report/clean/markpass/<stem>.casts.summary.tsv
     upcast_platforms: PathBuf, // report/clean/markpass/<stem>.casts.platforms.tsv
     upcast_profiles: PathBuf, // report/clean/markpass/<stem>.casts.profiles.tsv
@@ -122,6 +124,7 @@ impl StemPaths {
             checkpres_platforms: report_dir.join("convert/checkpres").join(format!("{stem}.platforms.tsv")),
             upcast_settings: report_dir.join("convert/upcast").join(format!("{stem}.summary.tsv")),
             direction: report_dir.join("convert/upcast").join(format!("{stem}.direction.tsv")),
+            direction_files: report_dir.join("convert/upcast").join(format!("{stem}.direction_files.tsv")),
             upcast: stage.join(format!("{stem}.{casts}summary.tsv")),
             upcast_platforms: stage.join(format!("{stem}.{casts}platforms.tsv")),
             upcast_profiles: stage.join(format!("{stem}.{casts}profiles.tsv")),
@@ -343,6 +346,13 @@ const DESC_UPCAST_PLATFORMS: &str = "The platforms with the most upcast levels, 
 
 const DESC_PASSES: &str = "Profiles by mark after this stage. A mixed profile can be found by more \
     than one test, so the test counts can add up to more than the mixed profiles.";
+
+const DESC_PASS_ISSUES: &str = "Profiles whose passes a user cannot tell apart from the file \
+    (`pass_severity`, `pass_reason`). Every mixed profile is an error: one direction mark per record \
+    cannot describe two passes, and the reason says how the file marks it (no direction variable, \
+    fill value, U, one A or D for several passes, several marks). A down or up profile is a warning \
+    when its rows carry several marks, when a down profile is marked A or an up profile D, or when an \
+    up profile has no A or D. A profile can have several reasons.";
 
 const DESC_PASSES_PLATFORMS: &str = "The platforms with the most mixed profiles, at most 10; every up \
     and mixed profile, with the tests' measures, is in the marks report.";
@@ -777,6 +787,9 @@ const DESC_DIRECTION: &str = "The direction mark each source record carries in t
     pass of a full cast is kept is decided from the pressures. The counts are over whole source \
     files, before the QC and region filters; a record is one profile of one file, before the merge.";
 
+const DESC_DIRECTION_FILES: &str = "Source files with and without a direction variable. A \
+    record of a file with the variable can still hold the fill value in its cell.";
+
 const DESC_DIRECTION_STORED: &str = "Each mark against the stored order. \"Disagree\" is the A \
     records stored going down and the D records stored going up, as a share of the records with \
     that mark.";
@@ -787,8 +800,15 @@ const DESC_DIRECTION_PLATFORMS: &str = "The platforms with the most records whos
 /// The Direction marks section lists at most this many platforms.
 const DIRECTION_TOP: usize = 10;
 
-/// The marks, in table order; `""` is no mark.
-pub(super) const MARKS: [(&str, &str); 4] = [("A", "A (ascending)"), ("D", "D (descending)"), ("U", "U (unknown)"), ("", "None")];
+/// The marks, in table order: `fill` is a fill cell, `none` a file with no
+/// direction variable (as `direction.tsv` writes them from 0.42).
+pub(super) const MARKS: [(&str, &str); 5] = [
+    ("A", "A (ascending)"),
+    ("D", "D (descending)"),
+    ("U", "U (unknown)"),
+    ("fill", "Fill value"),
+    ("none", "No variable"),
+];
 
 /// `n` as a share of `base`, like [`fmt_pct`], but `<0.1%` for a nonzero count
 /// that would round to `0.0%`, so a handful of records does not read as none.
@@ -835,7 +855,12 @@ impl Directions {
         let mut d = Directions::default();
         for r in &t.rows {
             let n = t.col("n_records").map(|i| parse_u64(r.get(i))).unwrap_or(0);
-            let mark = cell(r, "direction");
+            // Before 0.42 both a fill cell and a missing variable were "": count
+            // it as no variable, which most such records are.
+            let mark = match cell(r, "direction") {
+                m if m.is_empty() => "none".to_string(),
+                m => m,
+            };
             let add = |s: &mut Stored| match cell(r, "stored").as_str() {
                 "down" => s.down += n,
                 "up" => s.up += n,
@@ -858,7 +883,7 @@ impl Directions {
 
     /// Whether any record carries a mark.
     pub(super) fn any_mark(&self) -> bool {
-        self.by_mark.iter().any(|(m, s)| !m.is_empty() && s.total() > 0)
+        self.by_mark.iter().any(|(m, s)| matches!(m.as_str(), "A" | "D" | "U") && s.total() > 0)
     }
 }
 
@@ -881,6 +906,38 @@ fn direction_section(p: &StemPaths) -> Result<Option<Section>, Box<dyn Error>> {
             .chain(std::iter::once(vec!["All records".into(), fmt_int(total), String::new()]))
             .collect(),
     }];
+    let mut files = vec![path_str(&p.direction)];
+    if p.direction_files.exists() {
+        let t = Tsv::read(&p.direction_files)?;
+        let cell = |r: &[String], name: &str| t.col(name).and_then(|i| r.get(i)).cloned().unwrap_or_default();
+        let num = |r: &[String], name: &str| t.col(name).map(|i| parse_u64(r.get(i))).unwrap_or(0);
+        let mut with: BTreeSet<String> = BTreeSet::new();
+        let mut all: BTreeSet<String> = BTreeSet::new();
+        let (mut fill, mut fill_files) = (0u64, BTreeSet::new());
+        for r in &t.rows {
+            let f = cell(r, "filename");
+            if cell(r, "direction_variable") == "yes" {
+                with.insert(f.clone());
+            }
+            if num(r, "n_fill") > 0 {
+                fill += num(r, "n_fill");
+                fill_files.insert(f.clone());
+            }
+            all.insert(f);
+        }
+        tables.push(Table {
+            title: Some("Files".into()),
+            desc: DESC_DIRECTION_FILES.into(),
+            headers: ["Files", "Count"].iter().map(|s| s.to_string()).collect(),
+            rows: vec![
+                vec!["With a direction variable".into(), fmt_int(with.len() as u64)],
+                vec!["Without one".into(), fmt_int((all.len() - with.len()) as u64)],
+                vec!["With a fill cell".into(), fmt_int(fill_files.len() as u64)],
+                vec!["Records with a fill cell".into(), fmt_int(fill)],
+            ],
+        });
+        files.push(path_str(&p.direction_files));
+    }
     if d.any_mark() {
         let rows = MARKS
             .iter()
@@ -952,7 +1009,7 @@ fn direction_section(p: &StemPaths) -> Result<Option<Section>, Box<dyn Error>> {
         level: 1,
         title: "Direction marks".into(),
         desc: DESC_DIRECTION.into(),
-        files: vec![path_str(&p.direction)],
+        files,
         tables,
     }))
 }
@@ -1098,9 +1155,38 @@ fn pass_tables(p: &StemPaths) -> Result<Option<TablesAndFiles>, Box<dyn Error>> 
             row("Mixed: stored order", get("n_stored")),
             row("Mixed: repeated pressures", get("n_repeat")),
             row("Mixed: interleaved passes", get("n_zigzag")),
+            row("Mixed: two branches", get("n_branches")),
+            row("Mixed: dense passes", get("n_dense")),
             row("All profiles", n),
         ],
     }];
+    // Severity and reason (0.42 on): absent from older reports.
+    if t.col("n_error").is_some() {
+        let labels = [
+            ("error", "Errors (mixed)"),
+            ("warning", "Warnings"),
+            ("error_no_variable", "Error: no direction variable"),
+            ("error_fill", "Error: fill value"),
+            ("error_unknown", "Error: marked U"),
+            ("error_one_mark", "Error: one mark for several passes"),
+            ("error_several_marks", "Error: several marks"),
+            ("warning_several_marks", "Warning: several marks"),
+            ("warning_against_order", "Warning: mark against the order"),
+            ("warning_up_unmarked", "Warning: upcast with no A or D"),
+        ];
+        tables.push(Table {
+            title: Some("Passes the direction marks do not describe".into()),
+            desc: DESC_PASS_ISSUES.into(),
+            headers: ["Severity and reason", "Profiles", "Share", "Platforms"].iter().map(|s| s.to_string()).collect(),
+            rows: labels
+                .iter()
+                .map(|(k, label)| {
+                    let v = get(&format!("n_{k}"));
+                    vec![label.to_string(), fmt_int(v), share(v), fmt_int(get(&format!("platforms_{k}")))]
+                })
+                .collect(),
+        });
+    }
     let mut files = vec![path_str(&p.passes)];
     if p.passes_platforms.exists() {
         let pt = Tsv::read(&p.passes_platforms)?;
@@ -1114,7 +1200,7 @@ fn pass_tables(p: &StemPaths) -> Result<Option<TablesAndFiles>, Box<dyn Error>> 
             .iter()
             .take(PRES_ORDER_TOP)
             .map(|r| {
-                ["n_profiles", "n_up", "n_mixed", "n_stored", "n_repeat", "n_zigzag"]
+                ["n_profiles", "n_up", "n_mixed", "n_stored", "n_repeat", "n_zigzag", "n_branches", "n_dense", "n_warning"]
                     .iter()
                     .fold(vec![cell(r, "platform_code")], |mut v, c| {
                         v.push(fmt_int(num(r, c)));
@@ -1126,7 +1212,18 @@ fn pass_tables(p: &StemPaths) -> Result<Option<TablesAndFiles>, Box<dyn Error>> 
             tables.push(Table {
                 title: Some("Platforms with mixed profiles".into()),
                 desc: DESC_PASSES_PLATFORMS.into(),
-                headers: ["Platform", "Profiles", "Up", "Mixed", "Stored order", "Repeated pressures", "Interleaved"]
+                headers: [
+                    "Platform",
+                    "Profiles",
+                    "Up",
+                    "Mixed",
+                    "Stored order",
+                    "Repeated pressures",
+                    "Interleaved",
+                    "Two branches",
+                    "Dense",
+                    "Warnings",
+                ]
                     .iter()
                     .map(|s| s.to_string())
                     .collect(),

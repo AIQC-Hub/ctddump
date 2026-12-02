@@ -1,6 +1,8 @@
-//! The three tests that tell a profile holding two or more passes of a cast
-//! (`mixed`) from a downcast or an upcast, and the profile-level mark that
-//! `markpass` writes ([`COL_CAST_PASS`], [`COL_MIXED_BY`]).
+//! The tests that tell a profile holding two or more passes of a cast
+//! (`mixed`) from a downcast or an upcast, the profile-level mark that
+//! `markpass` writes ([`COL_CAST_PASS`], [`COL_MIXED_BY`]), and the severity of
+//! a profile whose passes the file's direction marks do not describe
+//! ([`COL_PASS_SEVERITY`], [`COL_PASS_REASON`], [`pass_issue`]).
 //!
 //! - **Test 1, `stored`** ([`stored_passes`]): the stored order of one source
 //!   record, before the merge's sort. The pressures are cut at every turn where
@@ -34,13 +36,152 @@ use crate::upcast::UpcastConfig;
 /// profile). Written by `markpass`.
 pub const COL_CAST_PASS: &str = "cast_pass";
 /// For a `mixed` profile, the tests that found it, joined by `+` in the order
-/// `stored`, `repeat`, `zigzag`; `""` otherwise. Written by `markpass`.
+/// `stored`, `repeat`, `zigzag`, `branches`, `dense`; `""` otherwise. Written
+/// by `markpass`.
 pub const COL_MIXED_BY: &str = "mixed_by";
 
 /// Values of [`COL_CAST_PASS`].
 pub const PASS_DOWN: &str = "down";
 pub const PASS_UP: &str = "up";
 pub const PASS_MIXED: &str = "mixed";
+
+/// Whether a user can tell the profile's passes apart from the file: `error`
+/// (every `mixed` profile), `warning`, or `""`. Written by `markpass` (0.42 on).
+pub const COL_PASS_SEVERITY: &str = "pass_severity";
+/// Why, as the codes of [`REASONS`] joined by `+` in that order; `""` with no
+/// severity. Written by `markpass` (0.42 on).
+pub const COL_PASS_REASON: &str = "pass_reason";
+/// Values of [`COL_PASS_SEVERITY`].
+pub const SEVERITY_ERROR: &str = "error";
+pub const SEVERITY_WARNING: &str = "warning";
+
+/// Bits of the direction marks found on a profile's rows ([`dir_bit`]).
+pub const DIR_NONE: u8 = 1;
+pub const DIR_FILL: u8 = 2;
+pub const DIR_U: u8 = 4;
+pub const DIR_A: u8 = 8;
+pub const DIR_D: u8 = 16;
+/// The direction bits with their report labels, in report order.
+pub const DIR_LABELS: [(u8, &str); 5] = [(DIR_A, "A"), (DIR_D, "D"), (DIR_U, "U"), (DIR_FILL, "fill"), (DIR_NONE, "none")];
+
+/// The bit of one row's `direction`: null is a file with no direction variable,
+/// `""` a fill cell (anything else unknown counts as a fill cell too).
+pub fn dir_bit(v: Option<&str>) -> u8 {
+    match v {
+        None => DIR_NONE,
+        Some("A") => DIR_A,
+        Some("D") => DIR_D,
+        Some("U") => DIR_U,
+        Some(_) => DIR_FILL,
+    }
+}
+
+/// The reason codes of [`COL_PASS_REASON`], by bit (bit `i` is `REASONS[i]`):
+///
+/// - errors, on `mixed` profiles: `no_variable` (a row from a file with no
+///   direction variable), `fill` (a fill cell), `unknown` (a `U` mark),
+///   `one_mark` (every row has the same `A` or the same `D`), `several_marks`
+///   (two or more of `A`, `D`, `U`, fill and no variable);
+/// - warnings, on `down` and `up` profiles: `several_marks`, `against_order`
+///   (a `down` profile with an `A` row, an `up` profile with a `D` row),
+///   `up_unmarked` (an `up` profile with no `A` or `D` row).
+pub const REASONS: [&str; 7] =
+    ["no_variable", "fill", "unknown", "one_mark", "several_marks", "against_order", "up_unmarked"];
+pub const R_NO_VARIABLE: u8 = 1;
+pub const R_FILL: u8 = 2;
+pub const R_UNKNOWN: u8 = 4;
+pub const R_ONE_MARK: u8 = 8;
+pub const R_SEVERAL_MARKS: u8 = 16;
+pub const R_AGAINST_ORDER: u8 = 32;
+pub const R_UP_UNMARKED: u8 = 64;
+
+/// The reasons ([`REASONS`] bits) of a profile with the direction bits `dirs`
+/// ([`dir_bit`] of every row, or-ed): `mixed` gives the error reasons (at least
+/// one), otherwise the warning reasons of an `up` or (`up` false) `down`
+/// profile, possibly none.
+pub fn pass_issue(mixed: bool, up: bool, dirs: u8) -> u8 {
+    let several = dirs.count_ones() >= 2;
+    let mut r = 0;
+    if mixed {
+        for (bit, reason) in [(DIR_NONE, R_NO_VARIABLE), (DIR_FILL, R_FILL), (DIR_U, R_UNKNOWN)] {
+            if dirs & bit != 0 {
+                r |= reason;
+            }
+        }
+        if dirs == DIR_A || dirs == DIR_D {
+            r |= R_ONE_MARK;
+        }
+        if several {
+            r |= R_SEVERAL_MARKS;
+        }
+        return r;
+    }
+    if several {
+        r |= R_SEVERAL_MARKS;
+    }
+    if (!up && dirs & DIR_A != 0) || (up && dirs & DIR_D != 0) {
+        r |= R_AGAINST_ORDER;
+    }
+    if up && dirs & (DIR_A | DIR_D) == 0 {
+        r |= R_UP_UNMARKED;
+    }
+    r
+}
+
+/// The severity of a profile with reasons `r` ([`pass_issue`]).
+pub fn severity(mixed: bool, r: u8) -> &'static str {
+    match (r, mixed) {
+        (0, _) => "",
+        (_, true) => SEVERITY_ERROR,
+        (_, false) => SEVERITY_WARNING,
+    }
+}
+
+/// [`COL_PASS_REASON`] for every combination of the reason bits.
+pub fn reason_table() -> Vec<String> {
+    (0..128u8)
+        .map(|r| REASONS.iter().enumerate().filter(|(i, _)| r & (1 << i) != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("+"))
+        .collect()
+}
+
+/// The issue counts `markpass` reports, by name: profiles by severity, then by
+/// severity and reason.
+pub const ISSUE_COUNTS: [&str; 10] = [
+    "n_error",
+    "n_warning",
+    "n_error_no_variable",
+    "n_error_fill",
+    "n_error_unknown",
+    "n_error_one_mark",
+    "n_error_several_marks",
+    "n_warning_several_marks",
+    "n_warning_against_order",
+    "n_warning_up_unmarked",
+];
+
+/// The slots of [`ISSUE_COUNTS`] a profile counts in.
+pub fn issue_slots(mixed: bool, r: u8) -> Vec<usize> {
+    let mut v = Vec::new();
+    if r == 0 {
+        return v;
+    }
+    if mixed {
+        v.push(0);
+        for i in 0..5 {
+            if r & (1 << i) != 0 {
+                v.push(2 + i);
+            }
+        }
+    } else {
+        v.push(1);
+        for (i, bit) in [R_SEVERAL_MARKS, R_AGAINST_ORDER, R_UP_UNMARKED].into_iter().enumerate() {
+            if r & bit != 0 {
+                v.push(7 + i);
+            }
+        }
+    }
+    v
+}
 
 /// Which way a pass goes: `Down` when pressure increases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,6 +454,281 @@ pub fn zigzag(x: &[f64], p: &[f64], res: f64, cfg: &ZigzagConfig) -> Zigzag {
     best
 }
 
+/// Settings of test 4.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BranchConfig {
+    /// Levels in the running window that splits the branches.
+    pub trend_levels: usize,
+    /// Levels in a window the branches are measured over (a shorter profile is
+    /// one window).
+    pub window: usize,
+    /// Levels between the starts of two windows.
+    pub step: usize,
+    /// Fewest levels (finite pressure and value) for the test to run.
+    pub min_levels: usize,
+    /// Smallest separation of the branches, in the variable's unit; at least
+    /// twice the data's resolution.
+    pub min_sep: f64,
+    /// Largest roughness of the branches, as a share of their separation.
+    pub max_ratio: f64,
+    /// Smallest share of level-to-level steps that change branch.
+    pub min_switch: f64,
+}
+
+pub const DEFAULT_BRANCHES_TREND_LEVELS: usize = 7;
+pub const DEFAULT_BRANCHES_WINDOW: usize = 40;
+pub const DEFAULT_BRANCHES_STEP: usize = 10;
+pub const DEFAULT_BRANCHES_MIN_LEVELS: usize = 15;
+pub const DEFAULT_BRANCHES_MIN_SEP: f64 = 0.02;
+pub const DEFAULT_BRANCHES_MAX_RATIO: f64 = 0.1;
+pub const DEFAULT_BRANCHES_MIN_SWITCH: f64 = 0.45;
+
+impl Default for BranchConfig {
+    fn default() -> Self {
+        BranchConfig {
+            trend_levels: DEFAULT_BRANCHES_TREND_LEVELS,
+            window: DEFAULT_BRANCHES_WINDOW,
+            step: DEFAULT_BRANCHES_STEP,
+            min_levels: DEFAULT_BRANCHES_MIN_LEVELS,
+            min_sep: DEFAULT_BRANCHES_MIN_SEP,
+            max_ratio: DEFAULT_BRANCHES_MAX_RATIO,
+            min_switch: DEFAULT_BRANCHES_MIN_SWITCH,
+        }
+    }
+}
+
+/// What test 4 found on one variable of one profile: the window reported.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Branches {
+    /// A window qualified.
+    pub marked: bool,
+    /// The reported window's separation (median offset of the upper branch
+    /// from the midpoint minus that of the lower), NaN when no window could be
+    /// measured.
+    pub sep: f64,
+    /// Its roughness (median offset of a branch level from the interpolation
+    /// between its two branch neighbours) over its separation.
+    pub ratio: f64,
+    /// Its share of steps that change branch.
+    pub switch: f64,
+}
+
+impl Default for Branches {
+    fn default() -> Self {
+        Branches { marked: false, sep: f64::NAN, ratio: f64::NAN, switch: f64::NAN }
+    }
+}
+
+/// Test 4 on one variable of one profile (levels with finite pressure and
+/// value, row order), with `res` its [`resolution`].
+///
+/// Two passes merged by pressure lie on two smooth curves, an upper and a lower
+/// branch, whatever the order the levels of the two alternate in (one level of
+/// each by turns, or one of one pass for two or three of the other). Around each
+/// level a straight line is fitted (least squares, against pressure) to the
+/// `trend_levels` levels; the level goes to the upper or lower branch by its
+/// side of the midpoint between the largest and smallest offset from that line.
+/// The line keeps a smooth cast with uneven steps in a gradient, or one
+/// interpolated onto a grid (straight between kinks), from looking like two
+/// branches; the midpoint, unlike a mean, does not lean to the pass with more
+/// levels. In a
+/// window of `window` levels (every `step` levels; the whole profile when it is
+/// shorter), the branches are far apart (`sep` at least the larger of `min_sep`
+/// and twice `res`), each is smooth on its own (`ratio` at most `max_ratio`),
+/// and the levels change branch often (`switch` at least `min_switch`). Noise
+/// has rough branches (`ratio` near 0.3), and a smooth profile has few branch
+/// changes. The window reported is the qualifying one with the smallest
+/// `ratio`, else the one with the smallest `ratio`.
+pub fn branches(x: &[f64], p: &[f64], res: f64, cfg: &BranchConfig) -> Branches {
+    let n = x.len().min(p.len());
+    let (x, p) = (&x[..n], &p[..n]);
+    let mut best = Branches::default();
+    if n < cfg.min_levels.max(3) {
+        return best;
+    }
+    // Midpoint of the running window, truncated at the ends.
+    let h = cfg.trend_levels / 2;
+    let e: Vec<f64> = (0..n)
+        .map(|i| {
+            let (a, b) = (i.saturating_sub(h), (i + h + 1).min(n));
+            let (w, wp) = (&x[a..b], &p[a..b]);
+            // The line through the window (least squares in pressure; flat
+            // when the window has one pressure).
+            let k = w.len() as f64;
+            let pm = wp.iter().sum::<f64>() / k;
+            let xm = w.iter().sum::<f64>() / k;
+            let sxx: f64 = wp.iter().map(|q| (q - pm) * (q - pm)).sum();
+            let slope =
+                if sxx > 1e-12 { wp.iter().zip(w).map(|(q, v)| (q - pm) * (v - xm)).sum::<f64>() / sxx } else { 0.0 };
+            let line = |j: usize| xm + slope * (wp[j] - pm);
+            let (lo, hi) = (0..w.len())
+                .map(|j| w[j] - line(j))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            x[i] - line(i - a) - (lo + hi) / 2.0
+        })
+        .collect();
+    let up: Vec<bool> = e.iter().map(|&v| v > 0.0).collect();
+    // Offset of each level from the interpolation between its branch neighbours.
+    let mut off = vec![f64::NAN; n];
+    for side in [true, false] {
+        let k: Vec<usize> = (0..n).filter(|&i| up[i] == side).collect();
+        for w in k.windows(3) {
+            let (i0, i1, i2) = (w[0], w[1], w[2]);
+            let span = p[i2] - p[i0];
+            let f = if span.abs() > 1e-9 { ((p[i1] - p[i0]) / span).clamp(0.0, 1.0) } else { 0.5 };
+            off[i1] = (x[i1] - (x[i0] * (1.0 - f) + x[i2] * f)).abs();
+        }
+    }
+    let win = cfg.window.max(3);
+    let mut starts: Vec<usize> = if n <= win { vec![0] } else { (0..=n - win).step_by(cfg.step.max(1)).collect() };
+    if n > win && !(n - win).is_multiple_of(cfg.step.max(1)) {
+        starts.push(n - win);
+    }
+    let thr = cfg.min_sep.max(2.0 * res) - 1e-9;
+    for s in starts {
+        let end = (s + win).min(n);
+        let (mut eu, mut el): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+        for i in s..end {
+            if up[i] { eu.push(e[i]) } else { el.push(e[i]) }
+        }
+        if eu.len() < 3 || el.len() < 3 {
+            continue;
+        }
+        let sep = median(&mut eu) - median(&mut el);
+        let mut o: Vec<f64> = off[s..end].iter().copied().filter(|v| v.is_finite()).collect();
+        if o.len() < 4 || sep <= 0.0 {
+            continue;
+        }
+        let ratio = median(&mut o) / sep;
+        let switch = (s + 1..end).filter(|&i| up[i] != up[i - 1]).count() as f64 / (end - s - 1) as f64;
+        let qualifies = sep >= thr && ratio <= cfg.max_ratio && switch >= cfg.min_switch;
+        let better = match (qualifies, best.marked) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => best.ratio.is_nan() || ratio < best.ratio,
+        };
+        if better {
+            best = Branches { marked: qualifies, sep, ratio, switch };
+        }
+    }
+    best
+}
+
+/// Settings of test 5.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DenseConfig {
+    /// Smallest density (distinct pressures per dbar) as a multiple of the
+    /// platform's median.
+    pub min_ratio: f64,
+    /// Smallest irregularity of the pressure steps ([`gap_irregularity`]).
+    pub min_irregularity: f64,
+    /// Fewest distinct pressures for a profile to be tested.
+    pub min_levels: usize,
+    /// Fewest profiles in a platform's median (`down` after tests 1 to 4, at
+    /// least 20 distinct pressures over at least 5 dbar).
+    pub min_profiles: usize,
+}
+
+pub const DEFAULT_DENSE_MIN_RATIO: f64 = 1.5;
+pub const DEFAULT_DENSE_MIN_IRREGULARITY: f64 = 0.5;
+pub const DEFAULT_DENSE_MIN_LEVELS: usize = 40;
+pub const DEFAULT_DENSE_MIN_PROFILES: usize = 20;
+/// A profile counts in its platform's median density with at least this many
+/// distinct pressures, over at least [`DENSE_BASE_MIN_SPAN`] dbar.
+pub const DENSE_BASE_MIN_LEVELS: usize = 20;
+pub const DENSE_BASE_MIN_SPAN: f64 = 5.0;
+/// Steps per window of [`gap_irregularity`].
+pub const GAP_WINDOW: usize = 20;
+
+impl Default for DenseConfig {
+    fn default() -> Self {
+        DenseConfig {
+            min_ratio: DEFAULT_DENSE_MIN_RATIO,
+            min_irregularity: DEFAULT_DENSE_MIN_IRREGULARITY,
+            min_levels: DEFAULT_DENSE_MIN_LEVELS,
+            min_profiles: DEFAULT_DENSE_MIN_PROFILES,
+        }
+    }
+}
+
+/// The pressure measures of test 5 for one profile.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spacing {
+    /// Distinct finite pressures.
+    pub n_distinct: usize,
+    /// Their span, in dbar.
+    pub span: f64,
+    /// `(n_distinct - 1) / span`, NaN for a zero span.
+    pub density: f64,
+    /// [`gap_irregularity`] of the distinct pressures.
+    pub irregularity: f64,
+}
+
+/// The distinct pressures of a profile, their density and irregularity.
+/// Repeated pressures are test 2's; here only the pressures a profile reaches
+/// count.
+pub fn spacing(p: &[f64]) -> Spacing {
+    let mut u: Vec<f64> = p.iter().copied().filter(|v| v.is_finite()).collect();
+    u.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    u.dedup();
+    let n = u.len();
+    let span = if n > 0 { u[n - 1] - u[0] } else { 0.0 };
+    Spacing {
+        n_distinct: n,
+        span,
+        density: if span > 0.0 { (n - 1) as f64 / span } else { f64::NAN },
+        irregularity: gap_irregularity(&u),
+    }
+}
+
+/// How irregular the steps between sorted distinct pressures are: the median,
+/// over windows of [`GAP_WINDOW`] steps (every half window), of the steps'
+/// coefficient of variation (population standard deviation over mean); with
+/// fewer steps, that of all steps (NaN under three). A cast steps down a
+/// regular grid (near 0, 0.2 to 0.4 with heave); several passes merged step
+/// irregularly (0.5 to 1). Windows keep a cast stored at two bin sizes regular.
+pub fn gap_irregularity(u: &[f64]) -> f64 {
+    let dp: Vec<f64> = u.windows(2).map(|w| w[1] - w[0]).collect();
+    let cv = |d: &[f64]| {
+        let m = d.iter().sum::<f64>() / d.len() as f64;
+        if m > 0.0 {
+            let var = d.iter().map(|v| (v - m) * (v - m)).sum::<f64>() / d.len() as f64;
+            var.sqrt() / m
+        } else {
+            f64::NAN
+        }
+    };
+    if dp.len() < GAP_WINDOW {
+        return if dp.len() > 2 { cv(&dp) } else { f64::NAN };
+    }
+    let mut c: Vec<f64> =
+        (0..=dp.len() - GAP_WINDOW).step_by(GAP_WINDOW / 2).map(|s| cv(&dp[s..s + GAP_WINDOW])).filter(|v| v.is_finite()).collect();
+    if c.is_empty() { f64::NAN } else { median(&mut c) }
+}
+
+/// Whether a profile counts in its platform's median density.
+pub fn dense_base(s: &Spacing) -> bool {
+    s.n_distinct >= DENSE_BASE_MIN_LEVELS && s.span >= DENSE_BASE_MIN_SPAN && s.density.is_finite()
+}
+
+/// Test 5 on one profile, given its platform's median density (`None` when the
+/// platform has fewer than `min_profiles` profiles in the median): denser than
+/// the platform's usual casts by `min_ratio` and stepping irregularly. Returns
+/// the density ratio (NaN without a median) and whether it marks the profile.
+pub fn dense(s: &Spacing, platform_median: Option<f64>, cfg: &DenseConfig) -> (f64, bool) {
+    let ratio = match platform_median {
+        Some(m) if m > 0.0 => s.density / m,
+        _ => return (f64::NAN, false),
+    };
+    let marked = s.n_distinct >= cfg.min_levels && ratio >= cfg.min_ratio && s.irregularity >= cfg.min_irregularity;
+    (ratio, marked)
+}
+
+/// The median of a list (as numpy), NaN when empty.
+pub fn median_of(mut v: Vec<f64>) -> f64 {
+    if v.is_empty() { f64::NAN } else { median(&mut v) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,10 +892,198 @@ mod tests {
         assert!(!z.marked && z.run_len == 0, "{z:?}");
     }
 
+    /// Two passes merged by pressure at a ratio of 1 to `k`: the second has
+    /// every `k`-th level of the first, shifted half its spacing, offset by `d`.
+    fn uneven(n: usize, k: usize, d: f64) -> (Vec<f64>, Vec<f64>) {
+        let (x1, p1) = smooth(n, 0.0, 0.0);
+        let mut v: Vec<(f64, f64)> = p1.iter().copied().zip(x1).collect();
+        for i in (0..n).step_by(k) {
+            let p = p1[i] + k as f64 / 2.0;
+            v.push((p, 15.0 - 10.0 * (p / 300.0) + d));
+        }
+        v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        (v.iter().map(|t| t.1).collect(), v.iter().map(|t| t.0).collect())
+    }
+
+    fn noisy(n: usize, amp: f64) -> (Vec<f64>, Vec<f64>) {
+        let p: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let mut s = 12345u64;
+        let x = p
+            .iter()
+            .map(|&p| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = (s >> 33) as f64 / (1u64 << 31) as f64;
+                15.0 - p / 100.0 + amp * (u - 0.5)
+            })
+            .collect();
+        (x, p)
+    }
+
+    /// Values stored to 0.001, as real data are (a noiseless smooth profile has
+    /// no meaningful resolution).
+    fn stored(x: Vec<f64>) -> Vec<f64> {
+        x.into_iter().map(|v| (v * 1000.0).round() / 1000.0).collect()
+    }
+
+    #[test]
+    fn branches_mark_even_and_uneven_merges() {
+        let c = BranchConfig::default();
+        for (k, d) in [(1, 0.04), (2, 0.04), (3, 0.04), (2, 0.07), (3, 0.07)] {
+            let (x, p) = if k == 1 { merged(100, d) } else { uneven(120, k, d) };
+            let x = stored(x);
+            let b = branches(&x, &p, resolution(&x), &c);
+            assert!(b.marked, "1:{k} at {d}: {b:?}");
+            assert!(b.sep > 0.5 * d && b.sep < 2.0 * d, "1:{k} at {d}: {b:?}");
+        }
+    }
+
+    #[test]
+    fn branches_leave_smooth_and_noisy_profiles() {
+        let c = BranchConfig::default();
+        let (x, p) = smooth(200, 0.0, 0.0);
+        assert!(!branches(&x, &p, resolution(&x), &c).marked);
+        // White noise of ±0.05 has rough branches.
+        let (x, p) = noisy(300, 0.1);
+        let b = branches(&x, &p, resolution(&x), &c);
+        assert!(!b.marked && b.ratio > 0.1, "{b:?}");
+        // Passes closer than the minimum separation.
+        let (x, p) = merged(100, 0.01);
+        let x = stored(x);
+        assert!(!branches(&x, &p, resolution(&x), &c).marked);
+        // Too few levels.
+        let (x, p) = merged(5, 0.1);
+        let b = branches(&x, &p, resolution(&x), &c);
+        assert!(!b.marked && b.sep.is_nan(), "{b:?}");
+    }
+
+    #[test]
+    fn branches_find_a_partial_merge() {
+        // A clean cast below 100 dbar, two passes above it.
+        let (mut x, mut p) = merged(50, 0.08);
+        let (x2, p2) = smooth(200, 51.0, 0.0);
+        x.extend(x2);
+        p.extend(p2);
+        let x = stored(x);
+        assert!(branches(&x, &p, resolution(&x), &BranchConfig::default()).marked);
+    }
+
+    #[test]
+    fn spacing_counts_distinct_pressures() {
+        let p = [1.0, 1.0, 2.0, 3.0, 3.0, 4.0, f64::NAN];
+        let s = spacing(&p);
+        assert_eq!((s.n_distinct, s.span, s.density), (4, 3.0, 1.0));
+        assert_eq!(s.irregularity, 0.0);
+    }
+
+    /// Three passes on a 0.5 dbar grid, each at its own random phase, the
+    /// pressures stored to 0.1 dbar (as LCLJ's merges).
+    fn three_passes(n: usize) -> Vec<f64> {
+        let mut s = 99u64;
+        let mut u = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut m: Vec<f64> =
+            (0..n).flat_map(|i| [0, 1, 2].map(|_| ((i as f64 * 0.5 + 0.5 * u()) * 10.0).round() / 10.0)).collect();
+        m.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        m
+    }
+
+    #[test]
+    fn regular_grids_are_regular_and_merges_are_not() {
+        let grid: Vec<f64> = (0..200).map(|i| i as f64 * 0.5).collect();
+        assert!(gap_irregularity(&grid) < 1e-9);
+        // A grid of 0.2 dbar above 20 dbar and 1 dbar below: regular in windows.
+        let mut two: Vec<f64> = (0..100).map(|i| i as f64 * 0.2).collect();
+        two.extend((20..200).map(|i| i as f64));
+        assert!(gap_irregularity(&two) < 0.1);
+        let mut m = three_passes(200);
+        m.dedup();
+        assert!(gap_irregularity(&m) > 0.5, "{}", gap_irregularity(&m));
+        assert!(gap_irregularity(&[1.0, 2.0]).is_nan());
+    }
+
+    #[test]
+    fn dense_needs_a_platform_median_and_both_measures() {
+        let c = DenseConfig::default();
+        let s = spacing(&three_passes(300));
+        let (r, marked) = dense(&s, None, &c);
+        assert!(r.is_nan() && !marked);
+        // About three levels per 0.5 dbar where the platform has two per dbar.
+        let (r, marked) = dense(&s, Some(2.0), &c);
+        assert!(marked && r > 2.0, "{r} {s:?}");
+        // As dense but on a regular grid: a cast binned finer, not a merge.
+        let fine: Vec<f64> = (0..900).map(|i| i as f64 / 6.0).collect();
+        assert!(!dense(&spacing(&fine), Some(2.0), &c).1);
+        // Irregular but no denser than usual.
+        assert!(!dense(&s, Some(5.0), &c).1);
+    }
+
     #[test]
     fn short_run_is_not_marked() {
         let (x, p) = merged(4, 0.1);
         let z = zigzag(&x, &p, resolution(&x), &ZigzagConfig::default());
         assert!(!z.marked && z.run_len < 10, "{z:?}");
+    }
+
+    #[test]
+    fn mixed_profiles_are_errors_with_how_the_file_marks_them() {
+        let t = reason_table();
+        let why = |dirs| t[pass_issue(true, false, dirs) as usize].clone();
+        assert_eq!(why(DIR_NONE), "no_variable");
+        assert_eq!(why(DIR_FILL), "fill");
+        assert_eq!(why(DIR_U), "unknown");
+        assert_eq!(why(DIR_D), "one_mark");
+        assert_eq!(why(DIR_A), "one_mark");
+        assert_eq!(why(DIR_A | DIR_D), "several_marks");
+        assert_eq!(why(DIR_D | DIR_U), "unknown+several_marks");
+        assert_eq!(why(DIR_D | DIR_FILL | DIR_NONE), "no_variable+fill+several_marks");
+        // Every mixed profile is an error, whatever its marks.
+        for dirs in 1..32u8 {
+            assert_eq!(severity(true, pass_issue(true, false, dirs)), SEVERITY_ERROR, "{dirs}");
+        }
+    }
+
+    #[test]
+    fn down_and_up_profiles_are_warned_only_when_the_marks_mislead() {
+        let t = reason_table();
+        let why = |up, dirs| t[pass_issue(false, up, dirs) as usize].clone();
+        // Downcasts: only an A mark or several marks.
+        for dirs in [DIR_NONE, DIR_FILL, DIR_U, DIR_D] {
+            assert_eq!(why(false, dirs), "", "{dirs}");
+        }
+        assert_eq!(why(false, DIR_A), "against_order");
+        assert_eq!(why(false, DIR_D | DIR_U), "several_marks");
+        assert_eq!(why(false, DIR_A | DIR_D), "several_marks+against_order");
+        // Upcasts: A is right, D is against, no A or D is unmarked.
+        assert_eq!(why(true, DIR_A), "");
+        assert_eq!(why(true, DIR_D), "against_order");
+        assert_eq!(why(true, DIR_NONE), "up_unmarked");
+        assert_eq!(why(true, DIR_FILL), "up_unmarked");
+        assert_eq!(why(true, DIR_U), "up_unmarked");
+        assert_eq!(why(true, DIR_A | DIR_D), "several_marks+against_order");
+        assert_eq!(severity(false, pass_issue(false, true, DIR_U)), SEVERITY_WARNING);
+        assert_eq!(severity(false, 0), "");
+    }
+
+    #[test]
+    fn issue_slots_count_by_severity_and_reason() {
+        assert!(issue_slots(false, 0).is_empty());
+        let names = |s: Vec<usize>| s.into_iter().map(|i| ISSUE_COUNTS[i]).collect::<Vec<_>>();
+        assert_eq!(names(issue_slots(true, R_UNKNOWN | R_SEVERAL_MARKS)), ["n_error", "n_error_unknown", "n_error_several_marks"]);
+        assert_eq!(
+            names(issue_slots(false, R_SEVERAL_MARKS | R_AGAINST_ORDER)),
+            ["n_warning", "n_warning_several_marks", "n_warning_against_order"]
+        );
+        assert_eq!(names(issue_slots(false, R_UP_UNMARKED)), ["n_warning", "n_warning_up_unmarked"]);
+    }
+
+    #[test]
+    fn dir_bit_tells_no_variable_from_fill() {
+        assert_eq!(dir_bit(None), DIR_NONE);
+        assert_eq!(dir_bit(Some("")), DIR_FILL);
+        assert_eq!(dir_bit(Some("A")), DIR_A);
+        assert_eq!(dir_bit(Some("D")), DIR_D);
+        assert_eq!(dir_bit(Some("U")), DIR_U);
     }
 }

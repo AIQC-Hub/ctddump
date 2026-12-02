@@ -7,8 +7,9 @@
 #   dropqc    Drop profiles flagged bad in time_qc / position_qc.
 #   filter    Keep profiles inside the region's bounding box(es).
 #   markpass  Mark every profile down, up or mixed (cast_pass, mixed_by), from
-#             convert_data.sh's markpres marks and two tests on the sorted
-#             profile, and count the full casts. The upcasts markpres separated
+#             convert_data.sh's markpres marks and four tests on the sorted
+#             profiles (repeat, zigzag, branches, dense), and count the full
+#             casts. The upcasts markpres separated
 #             are kept as profiles of their own (--upcast drop drops them).
 #   dropna    Drop profiles that are all-NA in temp, psal, or pres.
 #   report    Summarise each stage's Parquet output as TSV.

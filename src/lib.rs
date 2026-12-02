@@ -71,6 +71,8 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
                 upcast,
                 repeat: tests.repeat(),
                 zigzag: tests.zigzag(),
+                branches: tests.branches(),
+                dense: tests.dense(),
                 report,
                 pass_report,
             };
@@ -82,6 +84,8 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
                 upcast: markpass::UpcastAction::Drop,
                 repeat: tests.repeat(),
                 zigzag: tests.zigzag(),
+                branches: tests.branches(),
+                dense: tests.dense(),
                 report,
                 pass_report,
             };

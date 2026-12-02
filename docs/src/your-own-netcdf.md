@@ -194,7 +194,7 @@ psal        = "PSAL"        # likewise psal_qc / psal_dm
 pres        = "PRES"        # likewise pres_qc / pres_dm
 deph        = "DEPH"        # likewise deph_qc / deph_dm
 data_mode   = "DATA_MODE"   # per-profile data mode (profile-level layout)
-direction   = "DIRECTION"   # per-profile direction mark (A, D or U); "" for none
+direction   = "DIRECTION"   # per-profile direction mark (A, D or U); "" for none (direction is then null)
 
 [platform]                  # one of the two
 attribute = "platform_code" # time-depth default: a global attribute
@@ -246,9 +246,10 @@ The priority is: built-in default, then the `--config` file, then the flags.
   when you know the mode of your data.
 - **Direction.** A per-profile `char` variable (`DIRECTION` unless
   `[variables] direction` names another) gives the `direction` column: `A`,
-  `D` or `U` as stored, `""` for anything else. A variable you name must be
-  per-profile; the default one is read only when it is a per-profile `char`
-  variable, and otherwise left out with a warning.
+  `D` or `U` as stored, `""` for anything else (a fill cell). A variable you
+  name must be per-profile; the default one is read only when it is a
+  per-profile `char` variable, and otherwise left out with a warning. Without a
+  variable `direction` is null.
 - **Pressure and depth.** Whichever is missing is derived from the other with
   TEOS-10 at the profile's latitude, and flagged in `pres_conv` / `deph_conv`.
 

@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use polars::prelude::*;
 
 use crate::convert::common;
-use crate::passes::{self, RepeatConfig, ZigzagConfig};
+use crate::passes::{self, BranchConfig, DenseConfig, RepeatConfig, ZigzagConfig};
 use crate::upcast::{self, CastCase, Found, GroupMeta, Outcome, Pass, RecInfo, UpcastConfig};
 
 /// What `markpass` does with the upcasts `markpres` separated.
@@ -62,6 +62,8 @@ pub struct Opts {
     pub upcast: UpcastAction,
     pub repeat: RepeatConfig,
     pub zigzag: ZigzagConfig,
+    pub branches: BranchConfig,
+    pub dense: DenseConfig,
     /// The casts counted in this file (as `droppres --report` in 0.38 to 0.40).
     pub report: Option<PathBuf>,
     /// The marks: `<prefix>.summary.tsv`, `.platforms.tsv`, `.profiles.tsv`.
@@ -74,6 +76,8 @@ impl Default for Opts {
             upcast: UpcastAction::Keep,
             repeat: RepeatConfig::default(),
             zigzag: ZigzagConfig::default(),
+            branches: BranchConfig::default(),
+            dense: DenseConfig::default(),
             report: None,
             pass_report: None,
         }
@@ -95,24 +99,44 @@ pub struct Stats {
     pub n_stored: u64,
     pub n_repeat: u64,
     pub n_zigzag: u64,
+    pub n_branches: u64,
+    pub n_dense: u64,
+    /// Profiles by severity and reason, in the order of [`passes::ISSUE_COUNTS`].
+    pub issues: [u64; 10],
 }
+
+/// The columns of `markpres` that `markpass` keeps: the record's source numbers,
+/// so the stored order can be rebuilt downstream (sort by `filename`,
+/// `src_profile_no`, `src_observation_no`). The profiles a split cast becomes
+/// both keep the record's own numbers.
+pub const KEPT_COLUMNS: [&str; 2] = [upcast::COL_SRC_PROFILE_NO, upcast::COL_SRC_OBSERVATION_NO];
 
 /// Bits of a profile's mark: which tests found it.
 const BY_STORED: u8 = 1;
 const BY_REPEAT: u8 = 2;
 const BY_ZIGZAG: u8 = 4;
+const BY_BRANCHES: u8 = 8;
+const BY_DENSE: u8 = 16;
+/// The test bits, in the order [`passes::COL_MIXED_BY`] names them.
+const TESTS: [(u8, &str); 5] =
+    [(BY_STORED, "stored"), (BY_REPEAT, "repeat"), (BY_ZIGZAG, "zigzag"), (BY_BRANCHES, "branches"), (BY_DENSE, "dense")];
+const ALL_TESTS: u8 = 31;
 /// Set when every row of the profile is an upcast row.
-const IS_UP: u8 = 8;
+const IS_UP: u8 = 32;
 
-/// [`passes::COL_MIXED_BY`] for each combination of the three test bits.
-const MIXED_BY: [&str; 8] =
-    ["", "stored", "repeat", "stored+repeat", "zigzag", "stored+zigzag", "repeat+zigzag", "stored+repeat+zigzag"];
+/// [`passes::COL_MIXED_BY`] for each combination of the test bits: the names
+/// joined by `+`.
+fn mixed_by_table() -> Vec<String> {
+    (0..=ALL_TESTS)
+        .map(|m| TESTS.iter().filter(|(b, _)| m & b != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("+"))
+        .collect()
+}
 
-/// `cast_pass` and `mixed_by` of a mark.
-fn mark_strs(m: u8) -> (&'static str, &'static str) {
-    let tests = m & 7;
+/// `cast_pass` and `mixed_by` of a mark, `table` from [`mixed_by_table`].
+fn mark_strs(m: u8, table: &[String]) -> (&'static str, &str) {
+    let tests = m & ALL_TESTS;
     if tests != 0 {
-        (passes::PASS_MIXED, MIXED_BY[tests as usize])
+        (passes::PASS_MIXED, table[tests as usize].as_str())
     } else if m & IS_UP != 0 {
         (passes::PASS_UP, "")
     } else {
@@ -139,12 +163,15 @@ struct ProfAcc {
     pres_max: f32,
     files: BTreeSet<String>,
     src_profile_nos: BTreeSet<u32>,
-    directions: BTreeSet<String>,
+    /// The direction marks of the rows ([`passes::dir_bit`], or-ed).
+    dirs: u8,
     all_up: bool,
     stored: bool,
     /// Pressure and value of the levels with both finite, in row order.
     temp: (Vec<f64>, Vec<f64>),
     psal: (Vec<f64>, Vec<f64>),
+    /// Every finite pressure, in row order (test 5).
+    pres: Vec<f64>,
 }
 
 /// An `up` or `mixed` profile, for the profiles TSV.
@@ -155,6 +182,8 @@ struct ProfRow {
     lon: f64,
     lat: f64,
     mark: u8,
+    /// The reasons ([`passes::pass_issue`]).
+    reasons: u8,
     n_obs: u64,
     pres_min: f32,
     pres_max: f32,
@@ -165,19 +194,39 @@ struct ProfRow {
     n_repeat: usize,
     zz_temp: passes::Zigzag,
     zz_psal: passes::Zigzag,
+    br_temp: passes::Branches,
+    br_psal: passes::Branches,
+    spacing: passes::Spacing,
+    /// The density over the platform's median (NaN without one).
+    density_ratio: f64,
 }
 
-/// Per-platform counts: profiles, down, up, mixed, stored, repeat, zigzag.
-type PlatCounts = [u64; 7];
+/// A profile decided by tests 1 to 4, waiting for test 5, which needs its
+/// platform's median density (so after the whole file is read).
+struct Pending {
+    /// Index into the platform names.
+    plat: u32,
+    profile_no: u32,
+    mark: u8,
+    dirs: u8,
+    /// Counts in the platform's median density.
+    base: bool,
+    /// Not up: test 5 runs on it.
+    tested: bool,
+    spacing: passes::Spacing,
+    /// The report row, kept for profiles marked or candidates (with a pass
+    /// report).
+    row: Option<Box<ProfRow>>,
+}
 
-/// Decide one profile, record it, and add its report row.
-fn finish(
-    a: ProfAcc,
-    opts: &Opts,
-    marks: &mut HashMap<(String, u32), u8>,
-    rows: &mut Vec<ProfRow>,
-    plats: &mut BTreeMap<String, PlatCounts>,
-) {
+/// Per-platform counts: profiles, down, up, mixed, stored, repeat, zigzag,
+/// branches, dense, then [`passes::ISSUE_COUNTS`].
+type PlatCounts = [u64; 19];
+/// Where [`passes::ISSUE_COUNTS`] start in [`PlatCounts`].
+const ISSUE_AT: usize = 9;
+
+/// Run tests 1 to 4 on one profile and keep what test 5 needs.
+fn finish(a: ProfAcc, opts: &Opts, plat_ix: &mut HashMap<String, u32>, plat_names: &mut Vec<String>, pending: &mut Vec<Pending>) {
     let mut m = 0u8;
     if a.stored {
         m |= BY_STORED;
@@ -193,43 +242,132 @@ fn finish(
     if zz_temp.marked || zz_psal.marked {
         m |= BY_ZIGZAG;
     }
+    // Tests 4 and 5 leave up profiles alone: one upcast is one stored pass
+    // that test 1 has seen, and gliders sample their climbs densely.
+    let br = |(p, x): &(Vec<f64>, Vec<f64>)| {
+        if a.all_up { passes::Branches::default() } else { passes::branches(x, p, passes::resolution(x), &opts.branches) }
+    };
+    let (br_temp, br_psal) = (br(&a.temp), br(&a.psal));
+    if br_temp.marked || br_psal.marked {
+        m |= BY_BRANCHES;
+    }
     if a.all_up {
         m |= IS_UP;
     }
-    let c = plats.entry(a.platform_code.clone()).or_default();
-    c[0] += 1;
-    match mark_strs(m).0 {
-        passes::PASS_MIXED => c[3] += 1,
-        passes::PASS_UP => c[2] += 1,
-        _ => c[1] += 1,
-    }
-    for (bit, slot) in [(BY_STORED, 4), (BY_REPEAT, 5), (BY_ZIGZAG, 6)] {
-        if m & bit != 0 {
-            c[slot] += 1;
+    let spacing = passes::spacing(&a.pres);
+    let base = m == 0 && passes::dense_base(&spacing);
+    // Only these can be marked by test 5, so only they need a report row now.
+    let candidate = !a.all_up
+        && spacing.n_distinct >= opts.dense.min_levels
+        && spacing.irregularity >= opts.dense.min_irregularity;
+    let plat = match plat_ix.get(&a.platform_code) {
+        Some(&i) => i,
+        None => {
+            plat_names.push(a.platform_code.clone());
+            plat_ix.insert(a.platform_code.clone(), (plat_names.len() - 1) as u32);
+            (plat_names.len() - 1) as u32
         }
-    }
-    if m != 0 && opts.pass_report.is_some() {
+    };
+    // A down profile with a misleading mark is warned whatever test 5 says.
+    let warned = passes::pass_issue(false, a.all_up, a.dirs) != 0;
+    let row = ((m & (ALL_TESTS | IS_UP)) != 0 || candidate || warned).then(|| {
         let join = |s: &BTreeSet<String>| s.iter().filter(|v| !v.is_empty()).cloned().collect::<Vec<_>>().join(",");
-        rows.push(ProfRow {
+        Box::new(ProfRow {
             platform_code: a.platform_code.clone(),
             profile_no: a.profile_no,
             ts_ms: a.ts_ms,
             lon: a.lon,
             lat: a.lat,
             mark: m,
+            reasons: 0,
             n_obs: a.n_obs,
             pres_min: a.pres_min,
             pres_max: a.pres_max,
             files: join(&a.files),
             src_profile_nos: a.src_profile_nos.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","),
-            directions: join(&a.directions),
+            directions: passes::DIR_LABELS
+                .iter()
+                .filter(|(b, _)| a.dirs & b != 0)
+                .map(|(_, l)| *l)
+                .collect::<Vec<_>>()
+                .join(","),
             n_temp: a.temp.1.len(),
             n_repeat,
             zz_temp,
             zz_psal,
-        });
+            br_temp,
+            br_psal,
+            spacing,
+            density_ratio: f64::NAN,
+        })
+    });
+    pending.push(Pending {
+        plat,
+        profile_no: a.profile_no,
+        mark: m,
+        dirs: a.dirs,
+        base,
+        tested: !a.all_up,
+        spacing,
+        row: if opts.pass_report.is_some() { row } else { None },
+    });
+}
+
+/// Test 5 over the whole file, then the marks, the per-platform counts and the
+/// report rows. Returns each platform's median density and the number of
+/// profiles in it.
+#[allow(clippy::type_complexity)]
+fn decide(
+    pending: Vec<Pending>,
+    plat_names: &[String],
+    opts: &Opts,
+    marks: &mut HashMap<(String, u32), (u8, u8)>,
+    rows: &mut Vec<ProfRow>,
+    plats: &mut BTreeMap<String, PlatCounts>,
+) -> Vec<(f64, usize)> {
+    let mut base: Vec<Vec<f64>> = vec![Vec::new(); plat_names.len()];
+    for p in pending.iter().filter(|p| p.base) {
+        base[p.plat as usize].push(p.spacing.density);
     }
-    marks.insert((a.platform_code, a.profile_no), m);
+    let medians: Vec<(f64, usize)> = base.into_iter().map(|v| (v.len(), passes::median_of(v))).map(|(n, m)| (m, n)).collect();
+    for mut p in pending {
+        let (med, n_base) = medians[p.plat as usize];
+        let platform_median = (n_base >= opts.dense.min_profiles.max(1)).then_some(med);
+        let (ratio, dense) = passes::dense(&p.spacing, platform_median, &opts.dense);
+        if p.tested && dense {
+            p.mark |= BY_DENSE;
+        }
+        let name = &plat_names[p.plat as usize];
+        let c = plats.entry(name.clone()).or_default();
+        c[0] += 1;
+        if p.mark & ALL_TESTS != 0 {
+            c[3] += 1;
+        } else if p.mark & IS_UP != 0 {
+            c[2] += 1;
+        } else {
+            c[1] += 1;
+        }
+        for (slot, (bit, _)) in TESTS.iter().enumerate() {
+            if p.mark & bit != 0 {
+                c[4 + slot] += 1;
+            }
+        }
+        let mixed = p.mark & ALL_TESTS != 0;
+        let reasons = passes::pass_issue(mixed, p.mark & IS_UP != 0, p.dirs);
+        for slot in passes::issue_slots(mixed, reasons) {
+            c[ISSUE_AT + slot] += 1;
+        }
+        if let Some(mut r) = p.row.take() {
+            if p.mark != 0 || reasons != 0 {
+                r.mark = p.mark;
+                r.reasons = reasons;
+                r.density_ratio = ratio;
+                rows.push(*r);
+            }
+        }
+        marks.insert((name.clone(), p.profile_no), (p.mark, reasons));
+    }
+    medians
 }
 
 /// Mark the profiles of `src` and write them to `dest` (see the module docs).
@@ -314,9 +452,13 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
     // handled casts (any record with an outcome other than `sorted`).
     let mut touched: HashSet<(String, u32)> = HashSet::new();
     let mut handled: HashSet<GroupKey> = HashSet::new();
-    let mut marks: HashMap<(String, u32), u8> = HashMap::new();
+    let mut marks: HashMap<(String, u32), (u8, u8)> = HashMap::new();
     let mut prof_rows: Vec<ProfRow> = Vec::new();
     let mut plats: BTreeMap<String, PlatCounts> = BTreeMap::new();
+    let mut plat_ix: HashMap<String, u32> = HashMap::new();
+    let mut plat_names: Vec<String> = Vec::new();
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut seen: HashSet<(u32, u32)> = HashSet::new();
     let mut cur: Option<ProfAcc> = None;
     let mut offset = 0usize;
     while offset < total {
@@ -355,9 +497,11 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
             }
             if cur.as_ref().is_none_or(|a| a.profile_no != n || a.platform_code != p) {
                 if let Some(a) = cur.take() {
-                    finish(a, opts, &mut marks, &mut prof_rows, &mut plats);
+                    finish(a, opts, &mut plat_ix, &mut plat_names, &mut pending);
+                    let last = pending.last().expect("a profile was just finished");
+                    seen.insert((last.plat, last.profile_no));
                 }
-                if marks.contains_key(&(p.to_string(), n)) {
+                if plat_ix.get(p).is_some_and(|&ix| seen.contains(&(ix, n))) {
                     return Err(format!(
                         "{}: the rows of profile {}:{} are not contiguous (markpass reads the output of concat \
                          convert, or of a row filter after it)",
@@ -378,11 +522,12 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
                     pres_max: f32::NEG_INFINITY,
                     files: BTreeSet::new(),
                     src_profile_nos: BTreeSet::new(),
-                    directions: BTreeSet::new(),
+                    dirs: 0,
                     all_up: has_pass,
                     stored: false,
                     temp: (Vec::new(), Vec::new()),
                     psal: (Vec::new(), Vec::new()),
+                    pres: Vec::new(),
                 });
             }
             let a = cur.as_mut().expect("a profile is open");
@@ -393,7 +538,7 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
             if let Some(s) = spn.get(i) {
                 a.src_profile_nos.insert(s);
             }
-            a.directions.insert(dir.get(i).unwrap_or("").to_string());
+            a.dirs |= passes::dir_bit(dir.get(i));
             if has_pass {
                 let v = sp.get(i).unwrap_or("");
                 let pass = Pass::parse(v)
@@ -408,6 +553,7 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
             if let Some(pv) = pres.get(i).filter(|v| v.is_finite()) {
                 a.pres_min = a.pres_min.min(pv);
                 a.pres_max = a.pres_max.max(pv);
+                a.pres.push(pv as f64);
                 if let Some(t) = temp.get(i).filter(|v| v.is_finite()) {
                     a.temp.0.push(pv as f64);
                     a.temp.1.push(t as f64);
@@ -421,8 +567,11 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
         offset += count;
     }
     if let Some(a) = cur.take() {
-        finish(a, opts, &mut marks, &mut prof_rows, &mut plats);
+        finish(a, opts, &mut plat_ix, &mut plat_names, &mut pending);
     }
+    std::mem::drop(seen);
+    let medians = decide(pending, &plat_names, opts, &mut marks, &mut prof_rows, &mut plats);
+    let plat_medians: BTreeMap<String, (f64, usize)> = plat_names.into_iter().zip(medians).collect();
     // A profile that lost only some rows is renumbered; one that lost all is gone.
     touched.retain(|k| marks.contains_key(k));
 
@@ -474,27 +623,34 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
     if let Some(dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     }
+    // `src_profile_no` and `src_observation_no` stay (0.42 on): with them the
+    // stored order of every record can be rebuilt from the cleaned data.
     let to_drop: Vec<&str> = upcast::MARK_COLUMNS
         .iter()
         .chain(&[upcast::COL_SRC_DIRECTION, upcast::COL_SRC_PASS])
         .copied()
-        .filter(|c| schema.contains(c))
+        .filter(|c| !KEPT_COLUMNS.contains(c) && schema.contains(c))
         .collect();
-    let with_marks = |df: DataFrame, pass: Vec<&'static str>, by: Vec<&'static str>| -> PolarsResult<DataFrame> {
-        let mut df = df.drop_many(to_drop.iter().copied());
-        let at = df.get_column_index(upcast::COL_DIRECTION).map_or(df.width(), |i| i + 1);
-        df.insert_column(at, Series::new(passes::COL_CAST_PASS.into(), pass))?;
-        df.insert_column(at + 1, Series::new(passes::COL_MIXED_BY.into(), by))?;
-        Ok(df)
-    };
-    let out_empty = with_marks(empty.clone(), Vec::new(), Vec::new())?;
+    let with_marks =
+        |df: DataFrame, pass: Vec<&str>, by: Vec<&str>, sev: Vec<&str>, why: Vec<&str>| -> PolarsResult<DataFrame> {
+            let mut df = df.drop_many(to_drop.iter().copied());
+            let at = df.get_column_index(upcast::COL_DIRECTION).map_or(df.width(), |i| i + 1);
+            df.insert_column(at, Series::new(passes::COL_CAST_PASS.into(), pass))?;
+            df.insert_column(at + 1, Series::new(passes::COL_MIXED_BY.into(), by))?;
+            df.insert_column(at + 2, Series::new(passes::COL_PASS_SEVERITY.into(), sev))?;
+            df.insert_column(at + 3, Series::new(passes::COL_PASS_REASON.into(), why))?;
+            Ok(df)
+        };
+    let out_empty = with_marks(empty.clone(), Vec::new(), Vec::new(), Vec::new(), Vec::new())?;
     let out = std::fs::File::create(dest).map_err(|e| format!("Cannot create {}: {}", dest.display(), e))?;
     let mut writer = ParquetWriter::new(out).set_parallel(false).batched(&out_empty.schema())?;
     let renumber = schema.contains("observation_no") && !touched.is_empty();
     let mut next: HashMap<(String, u32), u32> = HashMap::new();
     let mut stats = Stats { n_rows: total as u64, ..Stats::default() };
     let mut wrote_any = false;
-    let mut last: Option<(String, u32, u8)> = None;
+    let mut last: Option<(String, u32, (u8, u8))> = None;
+    let table = mixed_by_table();
+    let reason_table = passes::reason_table();
     let mut offset = 0usize;
     while offset < total {
         let count = step.min(total - offset);
@@ -516,6 +672,8 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
         let pn = pn_s.u32()?;
         let mut pass = Vec::with_capacity(df.height());
         let mut by = Vec::with_capacity(df.height());
+        let mut sev = Vec::with_capacity(df.height());
+        let mut why = Vec::with_capacity(df.height());
         for i in 0..df.height() {
             let (p, n) = (pc.get(i).unwrap_or(""), pn.get(i).unwrap_or(0));
             let m = match &last {
@@ -528,9 +686,11 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
                     m
                 }
             };
-            let (a, b) = mark_strs(m);
+            let (a, b) = mark_strs(m.0, &table);
             pass.push(a);
             by.push(b);
+            sev.push(passes::severity(m.0 & ALL_TESTS != 0, m.1));
+            why.push(reason_table[m.1 as usize].as_str());
         }
         if renumber {
             let old_s = df.column("observation_no")?.clone();
@@ -551,7 +711,7 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
             let new = new.into_series().with_name("observation_no".into()).cast(old_s.dtype())?;
             df.with_column(new)?;
         }
-        let mut df = with_marks(df, pass, by)?;
+        let mut df = with_marks(df, pass, by, sev, why)?;
         // A filtered or replaced column can be chunked unlike the others, which
         // the batched writer refuses.
         df.align_chunks();
@@ -572,6 +732,11 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
         stats.n_stored += c[4];
         stats.n_repeat += c[5];
         stats.n_zigzag += c[6];
+        stats.n_branches += c[7];
+        stats.n_dense += c[8];
+        for (k, v) in stats.issues.iter_mut().enumerate() {
+            *v += c[ISSUE_AT + k];
+        }
     }
     if let Some(prefix) = cast_report {
         let mut found = casts_of(groups);
@@ -579,42 +744,62 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
         upcast::write_reports(prefix, None, &mut found, false)?;
     }
     if let Some(prefix) = &opts.pass_report {
-        write_pass_reports(prefix, opts, &stats, &plats, &mut prof_rows)?;
+        write_pass_reports(prefix, opts, &stats, &plats, &plat_medians, &mut prof_rows)?;
     }
     if drop {
         eprintln!("markpass: {} of {} level(s) dropped (upcasts).", stats.n_dropped, stats.n_rows);
     }
     eprintln!(
-        "markpass: {} profile(s): {} down, {} up, {} mixed (stored {}, repeat {}, zigzag {}).",
-        stats.n_profiles, stats.n_down, stats.n_up, stats.n_mixed, stats.n_stored, stats.n_repeat, stats.n_zigzag
+        "markpass: {} profile(s): {} down, {} up, {} mixed (stored {}, repeat {}, zigzag {}, branches {}, dense {}).",
+        stats.n_profiles,
+        stats.n_down,
+        stats.n_up,
+        stats.n_mixed,
+        stats.n_stored,
+        stats.n_repeat,
+        stats.n_zigzag,
+        stats.n_branches,
+        stats.n_dense
+    );
+    eprintln!(
+        "markpass: passes not described by the direction marks: {} error(s), {} warning(s).",
+        stats.issues[0], stats.issues[1]
     );
     Ok(stats)
 }
 
 /// Write `<prefix>.summary.tsv`, `.platforms.tsv` and `.profiles.tsv` (the `up`
-/// and `mixed` profiles, by platform and profile).
+/// and `mixed` profiles and the warned ones, by platform and profile).
 fn write_pass_reports(
     prefix: &Path,
     opts: &Opts,
     st: &Stats,
     plats: &BTreeMap<String, PlatCounts>,
+    medians: &BTreeMap<String, (f64, usize)>,
     rows: &mut [ProfRow],
 ) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = prefix.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Cannot create report directory {}: {}", parent.display(), e))?;
     }
-    let (r, z) = (&opts.repeat, &opts.zigzag);
+    let (r, z, b, d) = (&opts.repeat, &opts.zigzag, &opts.branches, &opts.dense);
     let mut f = upcast::create(&upcast::with_suffix(prefix, ".summary.tsv"))?;
     writeln!(
         f,
         "upcast\trepeat_min_share\trepeat_min_levels\trepeat_min_diff\trepeat_up\tzigzag_min_offset\t\
-         zigzag_min_run\tzigzag_max_smoothness\tn_profiles\tn_down\tn_up\tn_mixed\tn_stored\tn_repeat\tn_zigzag\t\
-         n_platforms"
+         zigzag_min_run\tzigzag_max_smoothness\tbranches_trend_levels\tbranches_window\tbranches_step\t\
+         branches_min_levels\tbranches_min_sep\tbranches_max_ratio\tbranches_min_switch\tdense_min_ratio\t\
+         dense_min_irregularity\tdense_min_levels\tdense_min_profiles\tn_profiles\tn_down\tn_up\tn_mixed\tn_stored\t\
+         n_repeat\tn_zigzag\tn_branches\tn_dense\tn_platforms\t{}\t{}",
+        passes::ISSUE_COUNTS.join("\t"),
+        passes::ISSUE_COUNTS.iter().map(|n| n.replacen("n_", "platforms_", 1)).collect::<Vec<_>>().join("\t"),
     )?;
+    let issue_platforms: Vec<String> = (0..passes::ISSUE_COUNTS.len())
+        .map(|k| plats.values().filter(|c| c[ISSUE_AT + k] > 0).count().to_string())
+        .collect();
     writeln!(
         f,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         opts.upcast.as_str(),
         r.min_share,
         r.min_levels,
@@ -623,6 +808,17 @@ fn write_pass_reports(
         z.min_offset,
         z.min_run,
         z.max_smoothness,
+        b.trend_levels,
+        b.window,
+        b.step,
+        b.min_levels,
+        b.min_sep,
+        b.max_ratio,
+        b.min_switch,
+        d.min_ratio,
+        d.min_irregularity,
+        d.min_levels,
+        d.min_profiles,
         st.n_profiles,
         st.n_down,
         st.n_up,
@@ -630,31 +826,50 @@ fn write_pass_reports(
         st.n_stored,
         st.n_repeat,
         st.n_zigzag,
+        st.n_branches,
+        st.n_dense,
         plats.len(),
+        st.issues.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\t"),
+        issue_platforms.join("\t"),
     )?;
     f.flush()?;
 
     let mut f = upcast::create(&upcast::with_suffix(prefix, ".platforms.tsv"))?;
-    writeln!(f, "platform_code\tn_profiles\tn_down\tn_up\tn_mixed\tn_stored\tn_repeat\tn_zigzag")?;
+    writeln!(
+        f,
+        "platform_code\tn_profiles\tn_down\tn_up\tn_mixed\tn_stored\tn_repeat\tn_zigzag\tn_branches\tn_dense\t\
+         n_density_base\tdensity_median\t{}",
+        passes::ISSUE_COUNTS.join("\t")
+    )?;
     for (code, c) in plats {
-        writeln!(f, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", code, c[0], c[1], c[2], c[3], c[4], c[5], c[6])?;
+        let (med, n_base) = medians.get(code).copied().unwrap_or((f64::NAN, 0));
+        // The median is used (and written) only from `dense_min_profiles` on.
+        let med = if n_base >= d.min_profiles.max(1) { upcast::fmt_f(med) } else { String::new() };
+        let counts: Vec<String> = c[..ISSUE_AT].iter().map(|v| v.to_string()).collect();
+        let issues: Vec<String> = c[ISSUE_AT..].iter().map(|v| v.to_string()).collect();
+        writeln!(f, "{}\t{}\t{}\t{}\t{}", code, counts.join("\t"), n_base, med, issues.join("\t"))?;
     }
     f.flush()?;
 
     rows.sort_by(|a, b| (&a.platform_code, a.profile_no).cmp(&(&b.platform_code, b.profile_no)));
+    let table = mixed_by_table();
+    let reason_table = passes::reason_table();
     let mut f = upcast::create(&upcast::with_suffix(prefix, ".profiles.tsv"))?;
     writeln!(
         f,
-        "platform_code\tprofile_no\tprofile_timestamp\tlongitude\tlatitude\tcast_pass\tmixed_by\tn_obs\tpres_min\t\
+        "platform_code\tprofile_no\tprofile_timestamp\tlongitude\tlatitude\tcast_pass\tmixed_by\tpass_severity\t\
+         pass_reason\tn_obs\tpres_min\t\
          pres_max\tfilename\tsrc_profile_no\tdirection\tn_temp\tn_repeat\tzigzag_temp_run\tzigzag_temp_smoothness\t\
-         zigzag_psal_run\tzigzag_psal_smoothness"
+         zigzag_psal_run\tzigzag_psal_smoothness\tbranches_temp_sep\tbranches_temp_ratio\tbranches_temp_switch\t\
+         branches_psal_sep\tbranches_psal_ratio\tbranches_psal_switch\tn_pres\tdensity\tdensity_ratio\t\
+         gap_irregularity"
     )?;
     let fp = |v: f32| if v.is_finite() { v.to_string() } else { String::new() };
     for p in rows.iter() {
-        let (pass, by) = mark_strs(p.mark);
+        let (pass, by) = mark_strs(p.mark, &table);
         writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             p.platform_code,
             p.profile_no,
             upcast::fmt_ts(p.ts_ms),
@@ -662,6 +877,8 @@ fn write_pass_reports(
             p.lat,
             pass,
             by,
+            passes::severity(p.mark & ALL_TESTS != 0, p.reasons),
+            reason_table[p.reasons as usize],
             p.n_obs,
             fp(p.pres_min),
             fp(p.pres_max),
@@ -674,6 +891,16 @@ fn write_pass_reports(
             upcast::fmt_f(p.zz_temp.smoothness),
             p.zz_psal.run_len,
             upcast::fmt_f(p.zz_psal.smoothness),
+            upcast::fmt_f(p.br_temp.sep),
+            upcast::fmt_f(p.br_temp.ratio),
+            upcast::fmt_f(p.br_temp.switch),
+            upcast::fmt_f(p.br_psal.sep),
+            upcast::fmt_f(p.br_psal.ratio),
+            upcast::fmt_f(p.br_psal.switch),
+            p.spacing.n_distinct,
+            upcast::fmt_f(p.spacing.density),
+            upcast::fmt_f(p.density_ratio),
+            upcast::fmt_f(p.spacing.irregularity),
         )?;
     }
     f.flush()?;

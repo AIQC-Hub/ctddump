@@ -31,7 +31,8 @@
 # carry six columns (src_profile_no, src_observation_no, src_direction,
 # upcast_outcome, is_upcast, src_pass) through the merge, which keeps each upcast
 # markpres separated as a profile of its own. clean_data.sh's markpass marks every
-# profile down, up or mixed and removes the columns.
+# profile down, up or mixed and removes the columns but src_profile_no and
+# src_observation_no.
 #
 # Regions:  arctic  baltic  mediterranean   (default: all three; "all" also works)
 #

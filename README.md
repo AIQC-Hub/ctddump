@@ -378,7 +378,7 @@ All converters produce a uniform, observation-level flat table:
 | `longitude` / `latitude` | `f32` (NRT) / `f64` (CORA) | |
 | `profile_longitude` / `profile_latitude` | `f32` (NRT) / `f64` (CORA) | from `PRECISE_*` or expanded `DEPLOY_*`; NaN when unavailable |
 | `time_qc` / `position_qc` | `String` | `""` if absent |
-| `direction` | `String` | the profile's direction mark from `DIRECTION`: `A` (ascending), `D` (descending), `U` (unknown); `""` when absent or a fill value |
+| `direction` | `String` | the profile's direction mark from `DIRECTION`: `A` (ascending), `D` (descending), `U` (unknown); `""` for a fill value; null when the file has no `DIRECTION` variable |
 | `filename` | `String` | source file stem |
 | `temp`, `psal`, `pres`, `deph` | `f32` | NaN where missing |
 | `temp_qc`, `psal_qc`, `pres_qc`, `deph_qc` | `String` | single-char flag; `""` if missing |

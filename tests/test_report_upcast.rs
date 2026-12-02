@@ -112,11 +112,11 @@ fn upcast_page_collects_products_sweep_and_checks() {
     assert!(!md.contains("Baltic GL"), "{md}");
 
     // Direction marks: the synthetic files have no marks, so all 11 records are
-    // "none"; one row per product, no total row (products can share files).
+    // "none" (no variable); one row per product, no total row (products can share files).
     let marks = md.find("## Direction marks").expect("direction section");
     assert!(md.find("## By product").unwrap() < marks && marks < md.find("## Settings").unwrap(), "{md}");
-    assert!(md.contains("| Mediterranean GL | 11 | 0 | 0 | 0 | 11 | 0 |  | 0 |  |"), "{md}");
-    assert!(md.contains("| Mediterranean CORA | 4 | 0 | 0 | 0 | 4 | 0 |  | 0 |  |"), "{md}");
+    assert!(md.contains("| Mediterranean GL | 11 | 0 | 0 | 0 | 0 | 11 | 0 |  | 0 |  |"), "{md}");
+    assert!(md.contains("| Mediterranean CORA | 4 | 0 | 0 | 0 | 0 | 4 | 0 |  | 0 |  |"), "{md}");
     assert_eq!(md.matches("All products").count(), 1, "only By product has a total row\n{md}");
 
     // Sweep: default first, then one change at a time; at rise 0.99 the full cast

@@ -781,6 +781,37 @@ fn mark_passes_stage_shows_the_marks_and_the_upcasts_kept_apart() {
     assert!(!md.contains('\u{2014}'), "em dash in output");
 }
 
+/// A 0.42 tree: the marks report counts the profiles by severity and reason.
+#[test]
+fn mark_passes_stage_shows_the_passes_the_marks_do_not_describe() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rep, out) = full_tree(dir.path(), "nrt_mo_gl");
+    let new = rep.join("clean/markpass");
+    fs::create_dir_all(&new).unwrap();
+    let issues = [
+        "n_error", "n_warning", "n_error_no_variable", "n_error_fill", "n_error_unknown", "n_error_one_mark",
+        "n_error_several_marks", "n_warning_several_marks", "n_warning_against_order", "n_warning_up_unmarked",
+    ];
+    let plat: Vec<String> = issues.iter().map(|n| n.replacen("n_", "platforms_", 1)).collect();
+    fs::write(
+        new.join("nrt_mo_gl.summary.tsv"),
+        format!(
+            "upcast\tn_profiles\tn_down\tn_up\tn_mixed\tn_platforms\t{}\t{}\n\
+             keep\t1000\t900\t80\t20\t2\t20\t50\t0\t0\t3\t15\t2\t1\t40\t9\t2\t2\t0\t0\t1\t2\t1\t1\t2\t1\n",
+            issues.join("\t"),
+            plat.join("\t")
+        ),
+    )
+    .unwrap();
+    let md = run_summary(&rep, &out, "nrt_mo_gl", "md", &dir.path().join("s.md"));
+    assert!(md.contains("Passes the direction marks do not describe"), "{md}");
+    assert!(md.contains("| Errors (mixed) | 20 | 2.00% | 2 |"), "{md}");
+    assert!(md.contains("| Error: one mark for several passes | 15 | 1.50% | 2 |"), "{md}");
+    assert!(md.contains("| Warning: mark against the order | 40 | 4.00% | 2 |"), "{md}");
+    assert!(md.contains("| Warning: upcast with no A or D | 9 | 0.90% | 1 |"), "{md}");
+    assert!(!md.contains('\u{2014}'), "em dash in output");
+}
+
 /// markpres's direction tally: (platform, mark, stored, class, records).
 fn write_direction(rep: &Path, stem: &str, rows: &[(&str, &str, &str, &str, u64)]) {
     let dir = rep.join("convert/upcast");
@@ -807,8 +838,8 @@ fn direction_section_sets_marks_against_the_stored_order() {
             ("P1", "D", "up", "up", 2),
             ("P2", "A", "down", "down", 1),
             ("P2", "U", "flat", "neither", 10),
-            ("P2", "", "down", "down", 4),
-            ("P2", "", "no_pres", "no_pres", 1),
+            ("P2", "fill", "down", "down", 4),
+            ("P2", "none", "no_pres", "no_pres", 1),
             ("P3", "D", "down", "down", 9000),
             ("P3", "D", "up", "up", 1),
         ],
@@ -821,17 +852,19 @@ fn direction_section_sets_marks_against_the_stored_order() {
     assert!(pres < marks && marks < clean, "section out of place\n{md}");
     assert!(md.contains("convert/upcast/nrt_mo_gl.direction.tsv"), "{md}");
 
-    // 9,127 records: A 9, D 9,103, U 10, none 5.
+    // 9,127 records: A 9, D 9,103, U 10, fill 4, no variable 1.
     assert!(md.contains("| A (ascending) | 9 | 0.1% |"), "{md}");
     assert!(md.contains("| D (descending) | 9,103 | 99.7% |"), "{md}");
-    assert!(md.contains("| None | 5 | 0.1% |"), "{md}");
+    assert!(md.contains("| Fill value | 4 | <0.1% |"), "{md}");
+    assert!(md.contains("| No variable | 1 | <0.1% |"), "{md}");
     assert!(md.contains("| All records | 9,127 |  |"), "{md}");
 
     // A stored down and D stored up disagree; a share under 0.05% is "<0.1%".
     assert!(md.contains("| A (ascending) | 9 | 6 | 3 | 0 | 0 | 6 | 66.7% |"), "{md}");
     assert!(md.contains("| D (descending) | 9,103 | 9,100 | 3 | 0 | 0 | 3 | <0.1% |"), "{md}");
     assert!(md.contains("| U (unknown) | 10 | 0 | 0 | 10 | 0 |  |  |"), "{md}");
-    assert!(md.contains("| None | 5 | 4 | 0 | 0 | 1 |  |  |"), "{md}");
+    assert!(md.contains("| Fill value | 4 | 4 | 0 | 0 | 0 |  |  |"), "{md}");
+    assert!(md.contains("| No variable | 1 | 0 | 0 | 0 | 1 |  |  |"), "{md}");
 
     // Platforms by disagreements, ties by code.
     let p1 = md.find("| P1 | 8 | 5 | 3 | 102 | 2 |").expect("P1 row");
@@ -845,10 +878,23 @@ fn direction_section_sets_marks_against_the_stored_order() {
 fn direction_section_without_marks_has_only_the_counts() {
     let dir = tempfile::tempdir().unwrap();
     let (rep, out) = full_tree(dir.path(), "cora_mo");
-    write_direction(&rep, "cora_mo", &[("6900001", "", "down", "down", 40), ("6900002", "", "up", "up", 2)]);
+    // A report from before 0.42 writes "" for both: counted as no variable.
+    write_direction(&rep, "cora_mo", &[("6900001", "", "down", "down", 40), ("6900002", "none", "up", "up", 2)]);
+    std::fs::write(
+        rep.join("convert/upcast/cora_mo.direction_files.tsv"),
+        "filename\tplatform_code\tdirection_variable\tn_records\tn_a\tn_d\tn_u\tn_fill\tn_none\n\
+         f1\t6900001\tno\t40\t0\t0\t0\t0\t40\n\
+         f2\t6900002\tyes\t2\t0\t0\t0\t2\t0\n\
+         f2\t6900003\tyes\t3\t3\t0\t0\t0\t0\n",
+    )
+    .unwrap();
     let md = run_summary(&rep, &out, "cora_mo", "md", &dir.path().join("s.md"));
     assert!(md.contains("## Direction marks"), "{md}");
-    assert!(md.contains("| None | 42 | 100.0% |"), "{md}");
+    assert!(md.contains("| No variable | 42 | 100.0% |"), "{md}");
+    assert!(md.contains("| With a direction variable | 1 |"), "{md}");
+    assert!(md.contains("| Without one | 1 |"), "{md}");
+    assert!(md.contains("| With a fill cell | 1 |"), "{md}");
+    assert!(md.contains("| Records with a fill cell | 2 |"), "{md}");
     assert!(md.contains("| A (ascending) | 0 | 0.0% |"), "{md}");
     assert!(!md.contains("Marks against the stored pressures"), "{md}");
 }

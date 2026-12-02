@@ -343,6 +343,7 @@ pub fn run(src: &Path, dest: Option<&Path>, opts: &Opts) -> Result<Option<Totals
     if let Some(prefix) = &opts.upcast_report {
         upcast::write_reports(prefix, Some(&opts.upcast), &mut found, true)?;
         upcast::write_directions(prefix, &found.directions)?;
+        upcast::write_direction_files(prefix, &found.direction_files)?;
         upcast::write_passes(prefix, &mut found.passes)?;
     }
     Ok(Some(totals))
@@ -493,7 +494,7 @@ fn check_file(path: &Path, opts: &Opts) -> Result<FileResult, Box<dyn Error>> {
                         min: f32::INFINITY,
                         max: f32::NEG_INFINITY,
                         any_conv: false,
-                        direction: dir.get(i).unwrap_or("").to_string(),
+                        direction: upcast::mark_label(dir.get(i)),
                     });
                     profs.len() - 1
                 }),
@@ -586,7 +587,7 @@ fn process_file(path: &Path, dest: Option<&Path>, opts: &Opts) -> Result<FileRes
 fn mark_series(
     src_pn: &[u32],
     src_obs: &[Option<u32>],
-    src_dir: &[String],
+    src_dir: &[Option<String>],
     marks: &upcast::Marks,
     off: usize,
     n: usize,
@@ -661,9 +662,9 @@ fn mark_file(path: &Path, dest: Option<&Path>, cfg: &UpcastConfig) -> Result<Fou
             })
             .collect()
     };
-    // Each row's record mark; "" where the file has none (or no column).
-    let src_dir: Vec<String> =
-        proj.column(upcast::COL_DIRECTION)?.str()?.into_iter().map(|v| v.unwrap_or("").to_string()).collect();
+    // Each row's record mark as stored: null where the file has no variable.
+    let src_dir: Vec<Option<String>> =
+        proj.column(upcast::COL_DIRECTION)?.str()?.into_iter().map(|v| v.map(str::to_string)).collect();
     drop(proj);
 
     if let Some(dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {

@@ -63,7 +63,8 @@ the per-file Parquet first, merge its marked copies, and mark the profiles with
 `src_pass`, `upcast_outcome`, `is_upcast`) like any other, and keys on one of
 them: the rows `markpres` marked as a separated upcast (`src_pass = up`) form a
 profile of their own, with the platform, time and position of their downcast
-and the next `profile_no`. No other profile's number moves. On unmarked files,
+and the next `profile_no`. No other profile's number moves. `markpass` later
+keeps `src_profile_no` and `src_observation_no` and removes the other four. On unmarked files,
 the merge's output is that of ctddump 0.37.2.
 
 ### Examples

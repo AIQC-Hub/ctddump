@@ -163,7 +163,7 @@ fn collect_nrt_chunk(
     let qc_type = spec.qc_type.as_ref();
     let time_qc: Vec<String> = common::read_qc_coord_chunk(file, spec.time_qc.as_deref(), qc_type, time_offset, time_count, obs_len)?;
     let position_qc: Vec<String> = common::read_qc_coord_chunk(file, spec.position_qc.as_deref(), qc_type, time_offset, time_count, obs_len)?;
-    let direction: Vec<String> = common::get_direction_chunk(file, spec, time_offset, time_count, obs_len)?;
+    let direction: Vec<Option<String>> = common::get_direction_chunk(file, spec, time_offset, time_count, obs_len)?;
     let dm_fallback = spec.dm_fallback();
 
     let filename: Vec<String> = vec![basename.to_string(); vec_size];

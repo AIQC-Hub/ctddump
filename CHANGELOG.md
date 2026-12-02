@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.42.0] - 2026-12-02
+
+### Added
+- Two more tests for `mixed`, for the merged passes 0.41 marked `down` (found and labelled by nrtqc-diff). Both use only the values and pressures in the file, and neither runs on `up` profiles:
+  - `branches` (test 4): two passes in any interleave, even (one level of each by turns) or uneven (one level of one pass for two or three of the other), lie on an upper and a lower smooth branch. Each level goes to a branch by its side of the midpoint of the offsets from a line fitted in pressure over the 7 levels around it; in a window of 40 levels (every 10; the whole profile when shorter, from 15 levels) the branches must be at least 0.02 apart (and twice the data's resolution), smooth on their own (roughness at most 0.1 of the separation) and change at 45% or more of the steps. On temperature and salinity apart. Options `--branches-trend-levels`, `--branches-window`, `--branches-step`, `--branches-min-levels`, `--branches-min-sep`, `--branches-max-ratio`, `--branches-min-switch`
+  - `dense` (test 5): three or more passes binned together on nearby pressures: at least 40 distinct pressures, at least 1.5 times the platform's median density (distinct pressures per dbar, over its `down` profiles in the file with at least 20 distinct pressures over 5 dbar, at least 20 of them), and irregular pressure steps (median coefficient of variation over windows of 20 steps at least 0.5). Decided once the whole file is read. Options `--dense-min-ratio`, `--dense-min-irregularity`, `--dense-min-levels`, `--dense-min-profiles`
+  - `mixed_by` can name `branches` and `dense` (after `stored`, `repeat`, `zigzag`). The `--pass-report` TSVs gain the settings and `n_branches`, `n_dense` (summary), `n_branches`, `n_dense`, `n_density_base`, `density_median` (platforms), and each test's measures (profiles: `branches_temp_sep`, `branches_temp_ratio`, `branches_temp_switch`, the same for `psal`, `n_pres`, `density`, `density_ratio`, `gap_irregularity`). The summary page's Mark passes tables gain the two tests
+- Each profile whose passes a user cannot tell apart from the file is flagged, with a severity and a reason (asked for by nrtqc-diff). `markpass` adds two columns after `mixed_by`, the same on every row of a profile:
+  - `pass_severity`: `error` for every `mixed` profile (one direction mark per record cannot describe two passes), `warning`, or `""`
+  - `pass_reason`: codes joined by `+`. Errors: `no_variable` (a row from a file with no direction variable), `fill` (a fill cell), `unknown` (`U`), `one_mark` (one `A` or `D` on all rows), `several_marks` (two or more different marks). Warnings, on `down` and `up` profiles: `several_marks` (such as one cast stored as a `D` and a `U` record whose levels interleave), `against_order` (a `down` profile with an `A` row, an `up` profile with a `D` row), `up_unmarked` (an `up` profile with no `A` or `D`)
+  - The `--pass-report` TSVs count the profiles by severity and reason (`n_error`, `n_warning`, `n_error_<reason>`, `n_warning_<reason>`; summary and platforms) and the platforms with any (`platforms_*`, summary); the profiles TSV lists the warned `down` profiles too, with both columns. `report parquet` counts `error_profiles` and `warning_profiles` and lists both columns at the profile level. The summary page gains a table of the profiles and platforms by severity and reason, and a Warnings column in the platforms with mixed profiles
+- `markpres --upcast-report` writes `<prefix>.direction_files.tsv`: each source file and platform, whether the file has a direction variable (`direction_variable`), and its records by mark (`n_a`, `n_d`, `n_u`, `n_fill`, `n_none`). The summary page's Direction marks section gains a Files table: files with and without the variable, and the records holding a fill value
+
+### Changed
+- `markpass` (and `droppres`) keep `src_profile_no` and `src_observation_no` in their output, so the cleaned and de-duplicated files carry each level's source record and stored position, and the stored order of any record can be rebuilt (sort by `filename`, `src_profile_no`, `src_observation_no`). A record split into a downcast and an upcast keeps its own numbering in both profiles. `upcast_outcome`, `is_upcast`, `src_direction` and `src_pass` are still removed
+- `direction` is null when the source file has no direction variable (or one that cannot be read as a per-record mark), and stays `""` for a fill cell; before, both were `""`. `src_direction` follows it. The reports write the two as `none` and `fill` (`direction.tsv`, the measures and order reports, the markpass profiles TSV), and the summary pages show them as two rows. Data converted before 0.42 reads as `fill`; a `direction.tsv` from before 0.42 is shown as no variable. Needs a rerun from `convert`
+
 ## [0.41.0] - 2026-12-02
 
 ### Added
@@ -458,7 +475,8 @@
 
 Initial import.
 
-[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.41.0...HEAD
+[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.42.0...HEAD
+[0.42.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.38.0...v0.39.0

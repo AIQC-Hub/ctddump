@@ -87,34 +87,57 @@ fn keep_separates_the_upcasts_and_marks_every_profile() {
     // An up record alone, and a group of up records only: up.
     assert_eq!(marks(&df, "BTUP", T0), [m("up", "", 400)]);
     assert_eq!(marks(&df, "UPON", T0), [m("up", "", 70)]);
-    // Heave, one stray level, shallow heave: downcasts.
+    // Heave and one stray level: downcasts.
     assert_eq!(marks(&df, "HEAV", T0), [m("down", "", 1001)]);
     assert_eq!(marks(&df, "STRY", T0), [m("down", "", 61)]);
-    assert_eq!(marks(&df, "SHAL", T0), [m("down", "", 30)]);
+    // Shallow heave is no full cast (the 5 dbar floor), but the fixtures'
+    // temperature is the stored level number: once sorted, the way down (1 to
+    // 4 dbar) and back (3.8 to 1.5) are two branches 10 to 20 apart, so test 4
+    // finds the two passes. Real heave reads the same water twice.
+    assert_eq!(marks(&df, "SHAL", T0), [m("mixed", "branches", 30)]);
 
     // Each profile is sorted by pressure and numbered 1..N.
     let (p, _) = profile(&df.clone().lazy().filter(col("cast_pass").eq(lit("up"))).collect().unwrap(), "FULL", T0);
     assert!(is_sorted(&p) && p.len() == 147);
 
     // The marks sit after `direction` when there is one, else at the end; the
-    // columns of markpres are gone.
+    // columns of markpres are gone but for the record's source numbers.
     let names: Vec<String> = df.get_column_names().iter().map(|s| s.to_string()).collect();
-    assert_eq!(&names[names.len() - 2..], ["cast_pass", "mixed_by"]);
-    for c in ["src_profile_no", "src_observation_no", "upcast_outcome", "is_upcast", "src_direction", "src_pass"] {
+    assert_eq!(&names[names.len() - 4..], ["cast_pass", "mixed_by", "pass_severity", "pass_reason"]);
+    for c in ["upcast_outcome", "is_upcast", "src_direction", "src_pass"] {
         assert!(df.column(c).is_err(), "{c}");
     }
+    // The full cast in one record: the downcast keeps 1..k and the upcast
+    // k+1..n of the record's own numbering, so the record can be put back.
+    let src_obs = |pass: &str| -> (u32, Vec<u32>) {
+        let g = df
+            .clone()
+            .lazy()
+            .filter(col("platform_code").eq(lit("FULL")).and(col("cast_pass").eq(lit(pass))))
+            .sort(["src_observation_no"], Default::default())
+            .collect()
+            .unwrap();
+        let pn: Vec<u32> = g.column("src_profile_no").unwrap().u32().unwrap().into_no_null_iter().collect();
+        assert!(pn.windows(2).all(|w| w[0] == w[1]));
+        (pn[0], g.column("src_observation_no").unwrap().u32().unwrap().into_no_null_iter().collect())
+    };
+    let ((pd, d), (pu, u)) = (src_obs("down"), src_obs("up"));
+    assert_eq!(pd, pu, "both profiles keep the record's profile_no");
+    assert_eq!(d, (1..=300).collect::<Vec<u32>>());
+    assert_eq!(u, (301..=447).collect::<Vec<u32>>());
 
     // The reports: counts, platforms, and the up profiles listed.
     let s = &tsv_rows(&with(&rep, ".summary.tsv"))[0];
     assert_eq!(
         (s["upcast"].as_str(), s["n_profiles"].as_str(), s["n_down"].as_str(), s["n_up"].as_str(), s["n_mixed"].as_str()),
-        ("keep", "11", "6", "5", "0")
+        ("keep", "11", "5", "5", "1")
     );
     let pl = tsv_rows(&with(&rep, ".platforms.tsv"));
     let splt = pl.iter().find(|r| r["platform_code"] == "SPLT").unwrap();
     assert_eq!((splt["n_down"].as_str(), splt["n_up"].as_str()), ("2", "2"));
+    // The five up profiles and SHAL (mixed).
     let pr = tsv_rows(&with(&rep, ".profiles.tsv"));
-    assert_eq!(pr.len(), 5);
+    assert_eq!(pr.len(), 6);
     let up = pr.iter().find(|r| r["platform_code"] == "SPLT" && r["n_obs"] == "847").unwrap();
     assert_eq!((up["cast_pass"].as_str(), up["src_profile_no"].as_str(), up["filename"].as_str()), ("up", "5049", "GL_PR_CT_SPLT"));
     // The cast report is still written, with the casts markpres separated.
@@ -283,8 +306,9 @@ fn repeats_and_zigzags_mark_merged_profiles() {
     assert_eq!(marks(&df, "A", T0 + 3_600_000), [m("down", "", 100)]);
     // Passes on the same levels also alternate about the line between
     // neighbours, so test 3 finds them too (as EGES:121).
-    assert_eq!(marks(&df, "A", T0 + 7_200_000), [m("mixed", "repeat+zigzag", 200)]);
-    assert_eq!(marks(&df, "A", T0 + 10_800_000), [m("mixed", "zigzag", 200)]);
+    // Test 4 finds both too: two smooth branches 0.05 and 0.1 apart.
+    assert_eq!(marks(&df, "A", T0 + 7_200_000), [m("mixed", "repeat+zigzag+branches", 200)]);
+    assert_eq!(marks(&df, "A", T0 + 10_800_000), [m("mixed", "zigzag+branches", 200)]);
 
     let pr = tsv_rows(&with(&rep, ".profiles.tsv"));
     assert_eq!(pr.len(), 2);
@@ -294,10 +318,25 @@ fn repeats_and_zigzags_mark_merged_profiles() {
     let s = &tsv_rows(&with(&rep, ".summary.tsv"))[0];
     assert_eq!((s["n_mixed"].as_str(), s["n_repeat"].as_str(), s["n_zigzag"].as_str()), ("2", "1", "2"));
 
-    // The settings are options: a larger offset misses the zigzag.
+    assert_eq!((s["n_branches"].as_str(), s["n_dense"].as_str()), ("2", "0"));
+    assert!(pr[1]["branches_temp_ratio"].parse::<f64>().unwrap() < 0.1);
+
+    // The settings are options: a larger offset misses the zigzag, a larger
+    // separation the branches.
     let out2 = dir.path().join("out2.parquet");
     dispatch(&["markpass", "--zigzag-min-offset", "0.2", merged.to_str().unwrap(), out2.to_str().unwrap()]);
-    assert_eq!(marks(&read(&out2), "A", T0 + 10_800_000), [m("down", "", 200)]);
+    assert_eq!(marks(&read(&out2), "A", T0 + 10_800_000), [m("mixed", "branches", 200)]);
+    let out3 = dir.path().join("out3.parquet");
+    dispatch(&[
+        "markpass",
+        "--zigzag-min-offset",
+        "0.2",
+        "--branches-min-sep",
+        "0.2",
+        merged.to_str().unwrap(),
+        out3.to_str().unwrap(),
+    ]);
+    assert_eq!(marks(&read(&out3), "A", T0 + 10_800_000), [m("down", "", 200)]);
 }
 
 #[test]
@@ -422,9 +461,13 @@ fn report_parquet_counts_the_marks() {
         dispatch(&["report", "parquet", "--level", level, out.to_str().unwrap(), tsv.to_str().unwrap()]);
         let r = &tsv_rows(&tsv)[0];
         assert_eq!((r["n_profiles"].as_str(), r["up_profiles"].as_str(), r["mixed_profiles"].as_str()), ("2", "0", "1"), "{level}");
+        // No direction column: the mixed profile is an error, no variable.
+        assert_eq!((r["error_profiles"].as_str(), r["warning_profiles"].as_str()), ("1", "0"), "{level}");
     }
     let tsv = dir.path().join("profile.tsv");
     dispatch(&["report", "parquet", "--level", "profile", out.to_str().unwrap(), tsv.to_str().unwrap()]);
     let r = tsv_rows(&tsv);
-    assert_eq!((r[1]["cast_pass"].as_str(), r[1]["mixed_by"].as_str()), ("mixed", "zigzag"));
+    assert_eq!((r[1]["cast_pass"].as_str(), r[1]["mixed_by"].as_str()), ("mixed", "zigzag+branches"));
+    assert_eq!((r[1]["pass_severity"].as_str(), r[1]["pass_reason"].as_str()), ("error", "no_variable"));
+    assert_eq!((r[0]["pass_severity"].as_str(), r[0]["pass_reason"].as_str()), ("", ""));
 }
