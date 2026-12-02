@@ -821,22 +821,24 @@ pub fn direction_note(file: &netcdf::File, spec: &SourceSpec) -> Option<String> 
 
 /// Read the profile slice `[prof_offset, prof_offset + prof_count)` of the
 /// per-profile direction variable (`DIRECTION(TIME)` in NRT, `DIRECTION(N_PROF)`
-/// in CORA) and tile each mark `obs_len` times (see [`direction_from_char`]).
-/// An absent, unnamed or unreadable variable gives `""` everywhere.
+/// in CORA) and tile each mark `obs_len` times (see [`direction_from_char`]: a
+/// fill cell is `""`). A file with no such variable, or one that cannot be read
+/// as a mark (see [`direction_note`]), gives null everywhere, so a missing
+/// variable is told apart from a fill cell.
 pub fn get_direction_chunk(
     file: &netcdf::File,
     spec: &SourceSpec,
     prof_offset: usize,
     prof_count: usize,
     obs_len: usize,
-) -> Result<Vec<String>, Box<dyn Error>> {
+) -> Result<Vec<Option<String>>, Box<dyn Error>> {
     let n = prof_count * obs_len;
     if spec.direction.is_empty() || direction_readable(file, &spec.direction, &spec.profile_dim) != Some(true) {
-        return Ok(vec![String::new(); n]);
+        return Ok(vec![None; n]);
     }
     let raw: Vec<NcChar> =
         get_coordinate_value_chunk(file, &spec.direction, prof_offset, prof_count, obs_len, NcChar(b' ' as i8))?;
-    Ok(raw.iter().map(|&NcChar(c)| direction_from_char(c as u8 as char)).collect())
+    Ok(raw.iter().map(|&NcChar(c)| Some(direction_from_char(c as u8 as char))).collect())
 }
 
 /// Print the data-mode notes for one file as a single warning line.

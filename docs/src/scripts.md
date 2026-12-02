@@ -240,6 +240,8 @@ after the merge). It writes:
 - `report/convert/upcast/<stem>.direction.tsv`: every record by its direction
   mark against its stored order, shown in the summary page's **Direction
   marks** section and on the cross-product **Full casts** page;
+- `report/convert/upcast/<stem>.direction_files.tsv`: each source file, whether
+  it has a direction variable, and its records by mark (0.42 on);
 - `report/convert/upcast/<stem>.passes.tsv`: the records whose stored order
   holds two or more passes.
 

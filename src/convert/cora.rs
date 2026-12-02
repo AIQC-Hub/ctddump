@@ -96,7 +96,7 @@ fn collect_cora_chunk(
     let position_qc: Vec<String> = common::read_qc_coord_chunk(file, spec.position_qc.as_deref(), qc_type, prof_offset, prof_count, n_levels)?;
 
     // Direction mark of each profile (`DIRECTION(N_PROF)` in the newer files).
-    let direction: Vec<String> = common::get_direction_chunk(file, spec, prof_offset, prof_count, n_levels)?;
+    let direction: Vec<Option<String>> = common::get_direction_chunk(file, spec, prof_offset, prof_count, n_levels)?;
 
     let filename: Vec<String> = vec![basename.to_string(); vec_size];
 

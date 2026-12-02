@@ -384,6 +384,12 @@ pub struct MeasureRow {
 /// ([`Measures::class`], or `no_pres`).
 pub type DirectionTally = BTreeMap<(String, String, &'static str, &'static str), u64>;
 
+/// Records counted by `(filename, platform_code)` and mark, in the order of
+/// [`FILE_MARKS`].
+pub type DirectionFiles = BTreeMap<(String, String), [u64; 5]>;
+/// The marks counted per file, as the reports write them.
+pub const FILE_MARKS: [&str; 5] = ["A", "D", "U", MARK_FILL, MARK_NONE];
+
 /// Everything the step found: the casts handled and the records looked at.
 #[derive(Debug, Default)]
 pub struct Found {
@@ -392,6 +398,8 @@ pub struct Found {
     /// Every record, by direction mark against its pressures (`markpres` only:
     /// a recount sees only the measured records).
     pub directions: DirectionTally,
+    /// Every record, by file and mark (`markpres` only).
+    pub direction_files: DirectionFiles,
     /// The records whose stored order holds two or more passes (`markpres` only).
     pub passes: Vec<PassRow>,
 }
@@ -402,6 +410,12 @@ impl Found {
         self.measures.extend(o.measures);
         for (k, v) in o.directions {
             *self.directions.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in o.direction_files {
+            let c = self.direction_files.entry(k).or_default();
+            for (a, b) in c.iter_mut().zip(v) {
+                *a += b;
+            }
         }
         self.passes.extend(o.passes);
     }
@@ -695,8 +709,25 @@ pub const MARK_COLUMNS: [&str; 4] = [COL_SRC_PROFILE_NO, COL_SRC_OBSERVATION_NO,
 /// the four columns above and `droppres` removes. Optional for `droppres`, so a
 /// file marked by 0.38 is still accepted.
 pub const COL_SRC_DIRECTION: &str = "src_direction";
-/// The per-profile direction column written by `convert`.
+/// The per-profile direction column written by `convert`: `A`, `D` or `U` as
+/// stored, `""` for a fill cell, null when the file has no `DIRECTION` variable
+/// (from 0.42; before, `""` for both).
 pub const COL_DIRECTION: &str = "direction";
+/// How the reports write a fill cell of the direction variable.
+pub const MARK_FILL: &str = "fill";
+/// How the reports write the mark of a file with no direction variable.
+pub const MARK_NONE: &str = "none";
+
+/// A row's direction mark as the reports write it: `A`, `D`, `U`, [`MARK_FILL`]
+/// for `""`, or [`MARK_NONE`] for null (no variable in the file).
+pub fn mark_label(v: Option<&str>) -> String {
+    match v {
+        None => MARK_NONE,
+        Some("") => MARK_FILL,
+        Some(m) => m,
+    }
+    .to_string()
+}
 /// Which pass each row belongs to, from the stored order ([`Pass`]): written by
 /// `markpres` (from 0.41), keyed on by `concat convert` (an `up` row joins only
 /// other `up` rows), and removed by `markpass`.
@@ -836,7 +867,7 @@ pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dy
                     groups.push((key, Vec::new()));
                     groups.len() - 1
                 });
-                groups[g].1.push(Record { profile_no: n, rows: Vec::new(), direction: dir.get(i).unwrap_or("").to_string() });
+                groups[g].1.push(Record { profile_no: n, rows: Vec::new(), direction: mark_label(dir.get(i)) });
                 (g, groups[g].1.len() - 1)
             }),
         };
@@ -904,6 +935,9 @@ pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dy
         for r in &recs {
             let class = r.m.as_ref().map_or("no_pres", Measures::class);
             *found.directions.entry((p.clone(), r.direction.clone(), stored_order(r.m.as_ref()), class)).or_insert(0) += 1;
+            if let Some(k) = FILE_MARKS.iter().position(|m| *m == r.direction) {
+                found.direction_files.entry((f.clone(), p.clone())).or_default()[k] += 1;
+            }
         }
         for (((rec, info), o), (cut, mp)) in records.iter().zip(&recs).zip(&outcomes).zip(cuts.iter().zip(&multi)) {
             for &r in &rec.rows {
@@ -1247,13 +1281,29 @@ pub fn write_reports(
     Ok(())
 }
 
-/// Write `<prefix>.direction.tsv`: records by platform, direction mark (empty
-/// for none), stored order and class, one row per combination that occurs.
+/// Write `<prefix>.direction.tsv`: records by platform, direction mark ([`mark_label`]:
+/// `fill` for a fill cell, `none` for a file with no direction variable),
+/// stored order and class, one row per combination that occurs.
 pub fn write_directions(prefix: &Path, tally: &DirectionTally) -> Result<(), Box<dyn Error>> {
     let mut f = create(&with_suffix(prefix, ".direction.tsv"))?;
     writeln!(f, "platform_code\tdirection\tstored\tclass\tn_records")?;
     for ((pc, dir, stored, class), n) in tally {
         writeln!(f, "{pc}\t{dir}\t{stored}\t{class}\t{n}")?;
+    }
+    f.flush()?;
+    Ok(())
+}
+
+/// Write `<prefix>.direction_files.tsv`: per file and platform, whether the file
+/// has a direction variable (`yes` when some record is not `none`) and its
+/// records by mark.
+pub fn write_direction_files(prefix: &Path, files: &DirectionFiles) -> Result<(), Box<dyn Error>> {
+    let mut f = create(&with_suffix(prefix, ".direction_files.tsv"))?;
+    writeln!(f, "filename\tplatform_code\tdirection_variable\tn_records\tn_a\tn_d\tn_u\tn_fill\tn_none")?;
+    for ((file, pc), c) in files {
+        let n: u64 = c.iter().sum();
+        let has = if c[4] < n { "yes" } else { "no" };
+        writeln!(f, "{file}\t{pc}\t{has}\t{n}\t{}\t{}\t{}\t{}\t{}", c[0], c[1], c[2], c[3], c[4])?;
     }
     f.flush()?;
     Ok(())

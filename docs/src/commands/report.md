@@ -53,6 +53,9 @@ Every row also reports:
 - `up_profiles` and `mixed_profiles` (`global`/`platform`), or `cast_pass` and
   `mixed_by` (`profile`): only when the file has [`markpass`](./markpass.md)'s
   columns. The other profiles are `down`.
+- `error_profiles` and `warning_profiles` (`global`/`platform`), or
+  `pass_severity` and `pass_reason` (`profile`): only when the file has
+  `markpass`'s severity columns (0.42 on).
 
 ```bash
 # Per-platform summary
@@ -143,8 +146,11 @@ share of the platform's profiles and the dates of the first and last one. The
 full lists stay in the order-report TSVs.
 
 The **Direction marks** section comes from the same `markpres` run: every
-source record counted by the direction mark its file gives it (`A`, `D`, `U`
-or none). A first table gives the records per mark. When any record has a
+source record counted by the direction mark its file gives it (`A`, `D`, `U`,
+a fill value, or no variable in the file). A first table gives the records per
+mark, and a **Files** table the source files with and without a direction
+variable and the records holding a fill value (from
+`report/convert/upcast/<stem>.direction_files.tsv`, 0.42 on). When any record has a
 mark, a second table sets each mark against the stored order of its
 pressures (down, up, flat, no pressure) and counts the marks that disagree:
 `A` records stored going down and `D` records stored going up. A **Platforms**

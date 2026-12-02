@@ -44,7 +44,8 @@ fn test_upcast_drop_default() {
 
     let df = read(&out);
     for c in MARKS {
-        assert!(df.column(c).is_err(), "{c} left after droppres");
+        let kept = c.starts_with("src_");
+        assert_eq!(df.column(c).is_ok(), kept, "{c}: droppres keeps only the source numbers");
     }
 
     // Split cast: the downcast record alone, 396 levels, 5.5 to 330.9 dbar.
@@ -204,10 +205,11 @@ fn test_upcast_keep_marks_nothing() {
     let plain = dir.path().join("plain.parquet");
     run_pipeline(&src, &out, &["--upcast", "keep"], &["--threads", "1"], None);
     run_concat(&src, &plain, &["--threads", "1"]);
-    // The data of 0.37.2, with the profile marks beside it.
+    // The data of 0.37.2, with the profile marks and the source numbers beside it.
     let df = read(&out);
     assert!(df.column("cast_pass").is_ok() && df.column("mixed_by").is_ok());
-    assert!(df.drop_many(["cast_pass", "mixed_by"]).equals_missing(&read(&plain)));
+    let extra = ["cast_pass", "mixed_by", "pass_severity", "pass_reason", "src_profile_no", "src_observation_no"];
+    assert!(df.drop_many(extra).equals_missing(&read(&plain)));
 }
 
 #[test]

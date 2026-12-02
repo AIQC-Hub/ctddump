@@ -44,6 +44,10 @@ const DM_CODES: [&str; 3] = ["R", "A", "D"];
 const PASS_COUNTS: [(&str, &str); 2] =
     [(crate::passes::PASS_UP, "up_profiles"), (crate::passes::PASS_MIXED, "mixed_profiles")];
 
+/// The profile counts by `pass_severity` that the report adds (0.42 on).
+const SEVERITY_COUNTS: [(&str, &str); 2] =
+    [(crate::passes::SEVERITY_ERROR, "error_profiles"), (crate::passes::SEVERITY_WARNING, "warning_profiles")];
+
 /// Suffix of the count of `<param>_dm` cells holding no code.
 const DM_UNKNOWN: &str = "unknown";
 
@@ -56,6 +60,11 @@ struct Opts {
     /// `up` and `mixed` profiles (`up_profiles`, `mixed_profiles`), and the
     /// profile level carries `cast_pass` and `mixed_by`.
     has_pass: bool,
+    /// A `markpass` `pass_severity` column is present (0.42 on): the report
+    /// also counts the profiles by severity (`error_profiles`,
+    /// `warning_profiles`), and the profile level carries `pass_severity` and
+    /// `pass_reason`.
+    has_severity: bool,
     /// The measures whose `<param>_dm` column is present: each gets per-code
     /// observation counts. Files converted before the data-mode columns existed
     /// have none, and their report is unchanged.
@@ -68,6 +77,8 @@ impl Opts {
             has_dup: schema.index_of("is_dup").is_some(),
             has_pass: schema.index_of(crate::passes::COL_CAST_PASS).is_some()
                 && schema.index_of(crate::passes::COL_MIXED_BY).is_some(),
+            has_severity: schema.index_of(crate::passes::COL_PASS_SEVERITY).is_some()
+                && schema.index_of(crate::passes::COL_PASS_REASON).is_some(),
             dm: MEASURES
                 .into_iter()
                 .filter(|m| schema.index_of(&format!("{m}_dm")).is_some())
@@ -186,6 +197,12 @@ fn platform_qc(lf: LazyFrame, o: &Opts) -> LazyFrame {
             plat_agg.push(col(crate::passes::COL_CAST_PASS).eq(lit(v)).sum().alias(name));
         }
     }
+    if o.has_severity {
+        prof_agg.push(col(crate::passes::COL_PASS_SEVERITY).first());
+        for (v, name) in SEVERITY_COUNTS {
+            plat_agg.push(col(crate::passes::COL_PASS_SEVERITY).eq(lit(v)).sum().alias(name));
+        }
+    }
     lf.group_by([col("platform_code"), col("profile_no")])
         .agg(prof_agg)
         .group_by([col("platform_code")])
@@ -213,6 +230,9 @@ fn platform_report(lf: LazyFrame, o: &Opts) -> Result<DataFrame, Box<dyn Error>>
     }
     if o.has_pass {
         select_cols.extend(PASS_COUNTS.iter().map(|(_, n)| col(*n)));
+    }
+    if o.has_severity {
+        select_cols.extend(SEVERITY_COUNTS.iter().map(|(_, n)| col(*n)));
     }
     select_cols.extend(geo_cols());
     select_cols.extend(measure_cols(o));
@@ -247,6 +267,10 @@ fn profile_report(lf: LazyFrame, o: &Opts) -> Result<DataFrame, Box<dyn Error>> 
             v.push(col(crate::passes::COL_CAST_PASS).first());
             v.push(col(crate::passes::COL_MIXED_BY).first());
         }
+        if o.has_severity {
+            v.push(col(crate::passes::COL_PASS_SEVERITY).first());
+            v.push(col(crate::passes::COL_PASS_REASON).first());
+        }
         v.extend(measure_aggs(o));
         v
     };
@@ -267,6 +291,10 @@ fn profile_report(lf: LazyFrame, o: &Opts) -> Result<DataFrame, Box<dyn Error>> 
     if o.has_pass {
         select_cols.push(col(crate::passes::COL_CAST_PASS));
         select_cols.push(col(crate::passes::COL_MIXED_BY));
+    }
+    if o.has_severity {
+        select_cols.push(col(crate::passes::COL_PASS_SEVERITY));
+        select_cols.push(col(crate::passes::COL_PASS_REASON));
     }
     select_cols.extend(measure_cols(o));
 
@@ -305,6 +333,9 @@ fn global_report(lf: LazyFrame, o: &Opts) -> Result<DataFrame, Box<dyn Error>> {
             if o.has_pass {
                 v.push(col(crate::passes::COL_CAST_PASS).first());
             }
+            if o.has_severity {
+                v.push(col(crate::passes::COL_PASS_SEVERITY).first());
+            }
             v
         })
         .collect()?;
@@ -334,6 +365,12 @@ fn global_report(lf: LazyFrame, o: &Opts) -> Result<DataFrame, Box<dyn Error>> {
         let pass = profiles.column(crate::passes::COL_CAST_PASS)?.str()?;
         for (v, name) in PASS_COUNTS {
             cols.push(Series::new(name.into(), vec![count_eq(pass, v)]));
+        }
+    }
+    if o.has_severity {
+        let sev = profiles.column(crate::passes::COL_PASS_SEVERITY)?.str()?;
+        for (v, name) in SEVERITY_COUNTS {
+            cols.push(Series::new(name.into(), vec![count_eq(sev, v)]));
         }
     }
     for name in ["longitude", "latitude"] {

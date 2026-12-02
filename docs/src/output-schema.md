@@ -13,7 +13,7 @@ from different sources can be merged directly.
 | `longitude` / `latitude` | `f32` (NRT) / `f64` (CORA) | `generic`: as NRT for `time-depth`, as CORA for `profile-level` |
 | `profile_longitude` / `profile_latitude` | `f32` (NRT) / `f64` (CORA) | from `PRECISE_*` or expanded `DEPLOY_*`; NaN when unavailable (always for `generic`) |
 | `time_qc` / `position_qc` | `String` | `""` if absent |
-| `direction` | `String` | the profile's direction mark: `A`, `D` or `U`; `""` when there is none (see [Direction](#direction)) |
+| `direction` | `String` | the profile's direction mark: `A`, `D` or `U`; `""` for a fill cell; null when the file has no direction variable (see [Direction](#direction)) |
 | `filename` | `String` | source file stem |
 | `temp`, `psal`, `pres`, `deph` | `f32` | NaN where missing |
 | `temp_qc`, `psal_qc`, `pres_qc`, `deph_qc` | `String` | single-char flag; `""` if missing |
@@ -21,12 +21,17 @@ from different sources can be merged directly.
 | `pres_conv`, `deph_conv` | `i8` | `1` = value derived by conversion |
 
 From [`markpass`](./commands/markpass.md) on (the cleaned and de-duplicated
-files), two more columns follow `direction`:
+files), four more columns follow `direction`, and the two source columns of
+`markpres` stay (from 0.42; see [The upcast mark columns](#the-upcast-mark-columns)):
 
 | Column | Type | Notes |
 |--------|------|-------|
 | `cast_pass` | `String` | the profile's pass: `down`, `up`, or `mixed` (two or more passes of a cast in one profile); the same on every row of a profile (see [Passes](#passes)) |
-| `mixed_by` | `String` | for `mixed`, the tests that found it: `stored`, `repeat`, `zigzag`, joined by `+`; `""` otherwise |
+| `mixed_by` | `String` | for `mixed`, the tests that found it: `stored`, `repeat`, `zigzag`, `branches`, `dense`, joined by `+`; `""` otherwise |
+| `pass_severity` | `String` | whether a user can tell the profile's passes apart from the file: `error` (every `mixed` profile), `warning`, or `""` (from 0.42; see [Passes the marks do not describe](#passes-the-marks-do-not-describe)) |
+| `pass_reason` | `String` | why: the reason codes joined by `+`; `""` with no severity |
+| `src_profile_no` | `u32` | the record's `profile_no` in the per-file Parquet, before the merge renumbered it |
+| `src_observation_no` | `u32` | the level's position in that record as the source file stores it |
 
 Pressure and depth are converted to each other with the TEOS-10 (`gsw`)
 routines when only one is present, and the `*_conv` columns flag which values
@@ -76,9 +81,13 @@ not increasing in pressure, run [`markpres`](./commands/markpres.md) with
 
 ### The upcast mark columns
 
-Between `markpres` and `markpass`, every row carries six more columns. They
-are removed by `markpass`, so the cleaned and de-duplicated files have the
-schema above, with `cast_pass` and `mixed_by`.
+Between `markpres` and `markpass`, every row carries six more columns.
+`markpass` removes four of them and keeps `src_profile_no` and
+`src_observation_no` (from 0.42), so the cleaned and de-duplicated files have
+the schema above, with `cast_pass`, `mixed_by` and the two source columns. With
+them, the stored order of any record can be rebuilt (sort by `filename`,
+`src_profile_no`, `src_observation_no`); a record `markpres` split into a
+downcast and an upcast keeps its own numbers in both profiles.
 
 | Column | Type | Meaning |
 |--------|------|---------|
@@ -101,8 +110,10 @@ in some CORA files. `direction` copies it to every observation of the profile:
 | `D` | descending profile (a downcast) |
 | `U` | unknown |
 
-A fill cell (`" "`), any other character, and a file without the variable give
-`""`. Of the products the pipeline reads, the Mediterranean global and regional
+A fill cell (`" "`) and any other character give `""`. A file without the
+variable, or with one that cannot be read as a per-record mark, gives null
+(from 0.42; before, `""` too, so the two could not be told apart). The reports
+write a fill cell as `fill` and no variable as `none`. Of the products the pipeline reads, the Mediterranean global and regional
 NRT files and the Arctic global NRT files carry it; the Baltic and Arctic
 regional NRT files and the CORA files do not. The `generic` format reads a
 variable named `DIRECTION` too, or the one `[variables] direction` names.
@@ -120,6 +131,31 @@ show it (see
 `direction` stays with each row, so a joined profile can hold rows of different
 marks.
 
+### Passes the marks do not describe
+
+One mark per record cannot describe a record that holds two passes, and a user
+of the data has nothing else to tell the passes apart by. `markpass` therefore
+gives each profile a `pass_severity` and a `pass_reason` (from 0.42), from its
+`cast_pass` and the set of marks on its rows (`A`, `D`, `U`, fill, no
+variable):
+
+| Severity | Reason | When |
+|----------|--------|------|
+| `error` | `no_variable` | a `mixed` profile with a row from a file with no direction variable |
+| `error` | `fill` | a `mixed` profile with a fill cell |
+| `error` | `unknown` | a `mixed` profile with a `U` row |
+| `error` | `one_mark` | a `mixed` profile whose rows all carry the same `A` or the same `D`: one mark for several passes |
+| `error` | `several_marks` | a `mixed` profile whose rows carry two or more different marks (fill and no variable count) |
+| `warning` | `several_marks` | a `down` or `up` profile whose rows carry two or more different marks, such as one cast stored as a `D` and a `U` record whose levels interleave |
+| `warning` | `against_order` | a `down` profile with an `A` row, or an `up` profile with a `D` row |
+| `warning` | `up_unmarked` | an `up` profile with no `A` or `D` row: no variable, fill or `U`; its pressures still show the direction |
+
+Every `mixed` profile is an error, with at least one reason; a `down` profile
+with no mark or `U` gets nothing, since its pressures show the direction.
+Several reasons are joined by `+` in the order of the table (`unknown+several_marks`).
+Data converted before 0.42 has `""` for both a fill cell and no variable, so
+its profiles read as `fill`.
+
 ## Passes
 
 [`markpass`](./commands/markpass.md) gives every profile a `cast_pass`:
@@ -132,8 +168,11 @@ marks.
 
 `mixed_by` says which tests found a mixed profile: `stored` (the stored order
 of a source record goes down and up more than once), `repeat` (many levels
-repeat a pressure with a different temperature) and `zigzag` (the sorted levels
-alternate between two smooth passes). A downcast and its upcast share platform,
+repeat a pressure with a different temperature), `zigzag` (the sorted levels
+alternate between two smooth passes), `branches` (the sorted levels lie on an
+upper and a lower smooth branch, in any interleave) and `dense` (far more
+levels than the platform's casts, on irregular pressure steps: several passes
+binned together). A downcast and its upcast share platform,
 time and position, so identify a profile by `(platform_code, profile_no)`.
 
 ## Data mode
