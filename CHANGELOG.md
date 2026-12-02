@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.42.0] - 2026-12-02
+
 ### Added
 - Two more tests for `mixed`, for the merged passes 0.41 marked `down` (found and labelled by nrtqc-diff). Both use only the values and pressures in the file, and neither runs on `up` profiles:
   - `branches` (test 4): two passes in any interleave, even (one level of each by turns) or uneven (one level of one pass for two or three of the other), lie on an upper and a lower smooth branch. Each level goes to a branch by its side of the midpoint of the offsets from a line fitted in pressure over the 7 levels around it; in a window of 40 levels (every 10; the whole profile when shorter, from 15 levels) the branches must be at least 0.02 apart (and twice the data's resolution), smooth on their own (roughness at most 0.1 of the separation) and change at 45% or more of the steps. On temperature and salinity apart. Options `--branches-trend-levels`, `--branches-window`, `--branches-step`, `--branches-min-levels`, `--branches-min-sep`, `--branches-max-ratio`, `--branches-min-switch`
@@ -473,7 +475,8 @@
 
 Initial import.
 
-[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.41.0...HEAD
+[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.42.0...HEAD
+[0.42.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.38.0...v0.39.0
