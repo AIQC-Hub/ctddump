@@ -713,7 +713,8 @@ fn drop_upcasts_stage_follows_the_region_filter() {
     let md = run_summary(&rep, &out, "nrt_mo_gl", "md", &dir.path().join("s.md"));
 
     let filter = md.find("### Filter by region").unwrap();
-    let full = md.find("### Drop upcasts").expect("section missing");
+    // A 0.38 to 0.40 tree (clean/droppres/) is read as the Mark passes stage.
+    let full = md.find("### Mark passes").expect("section missing");
     let na = md.find("### Drop all-NA profiles").unwrap();
     assert!(filter < full && full < na, "section out of place\n{md}");
     assert!(md.contains("| Upcasts | dropped |"), "{md}");
@@ -735,8 +736,49 @@ fn drop_upcasts_stage_in_keep_mode_shows_only_the_mode() {
     let (rep, out) = full_tree(dir.path(), "nrt_mo_gl");
     write_upcast(&rep, "nrt_mo_gl", "keep", &[]);
     let md = run_summary(&rep, &out, "nrt_mo_gl", "md", &dir.path().join("s.md"));
-    assert!(md.contains("| Upcasts | kept (sorted with the downcast) |"), "{md}");
+    assert!(md.contains("| Upcasts | not looked for (sorted with the downcast) |"), "{md}");
     assert!(!md.contains("Casts split over records"), "{md}");
+}
+
+/// A 0.41 tree: markpass's cast reports (`.casts.`) and marks, in keep mode.
+#[test]
+fn mark_passes_stage_shows_the_marks_and_the_upcasts_kept_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rep, out) = full_tree(dir.path(), "nrt_mo_gl");
+    write_upcast(&rep, "nrt_mo_gl", "drop", &[("FGTO", 2, 1947, 3, 1_500_000)]);
+    let old = rep.join("clean/droppres");
+    let new = rep.join("clean/markpass");
+    fs::create_dir_all(&new).unwrap();
+    for (from, to) in [("summary", "casts.summary"), ("platforms", "casts.platforms")] {
+        fs::rename(old.join(format!("nrt_mo_gl.{from}.tsv")), new.join(format!("nrt_mo_gl.{to}.tsv"))).unwrap();
+    }
+    if old.join("nrt_mo_gl.parquet.tsv").exists() {
+        fs::rename(old.join("nrt_mo_gl.parquet.tsv"), new.join("nrt_mo_gl.parquet.tsv")).unwrap();
+    }
+    fs::remove_dir_all(&old).unwrap();
+    fs::write(
+        new.join("nrt_mo_gl.summary.tsv"),
+        "upcast\trepeat_min_share\trepeat_min_levels\trepeat_min_diff\tzigzag_min_offset\tzigzag_min_run\t\
+         zigzag_max_smoothness\tn_profiles\tn_down\tn_up\tn_mixed\tn_stored\tn_repeat\tn_zigzag\tn_platforms\n\
+         keep\t0.1\t5\t0.01\t0.02\t10\t0.5\t1000\t900\t80\t20\t5\t8\t12\t2\n",
+    )
+    .unwrap();
+    fs::write(
+        new.join("nrt_mo_gl.platforms.tsv"),
+        "platform_code\tn_profiles\tn_down\tn_up\tn_mixed\tn_stored\tn_repeat\tn_zigzag\n\
+         EGES\t100\t80\t5\t15\t0\t8\t9\nFGTO\t900\t820\t75\t5\t5\t0\t3\n",
+    )
+    .unwrap();
+    let md = run_summary(&rep, &out, "nrt_mo_gl", "md", &dir.path().join("s.md"));
+    assert!(md.contains("### Mark passes"), "{md}");
+    assert!(md.contains("| Upcasts | kept, as profiles of their own |"), "{md}");
+    assert!(md.contains("| Upcast levels kept apart | 1,500,000 |"), "{md}");
+    assert!(md.contains("| Mixed | 20 | 2.00% |"), "{md}");
+    assert!(md.contains("| Mixed: interleaved passes | 12 | 1.20% |"), "{md}");
+    assert!(md.contains("| EGES | 100 | 5 | 15 | 0 | 8 | 9 |"), "{md}");
+    assert!(md.find("| EGES | 100").unwrap() < md.find("| FGTO | 900").unwrap(), "{md}");
+    assert!(md.contains("clean/markpass/nrt_mo_gl.casts.platforms.tsv"), "{md}");
+    assert!(!md.contains('\u{2014}'), "em dash in output");
 }
 
 /// markpres's direction tally: (platform, mark, stored, class, records).

@@ -12,7 +12,9 @@ ctddump dedup [OPTIONS] <src.parquet> <dest.parquet>
 rounding by default), so it can run standalone with the same options. Within
 each group of profiles sharing a key, it keeps the profile with the **most
 observation rows**; ties are broken by **first appearance**. Profiles with no key
-(NaN position or null timestamp) are always kept.
+(NaN position or null timestamp) are always kept. With `markpass`'s
+`cast_pass` column, an `up` profile is keyed apart, as in `markdup`, so a
+downcast and its upcast are both kept.
 
 If the input has an `is_dup` column (from `markdup`), it is reset to `false`:
 the survivors are unique, so the schema stays stable across the

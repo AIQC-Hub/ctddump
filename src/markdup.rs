@@ -49,6 +49,8 @@ pub fn run(opts: &KeyOpts, src: &Path, dest: &Path, dups: &Path) -> Result<(), B
             .map_err(|e| format!("Cannot scan {}: {}", src.display(), e))
     };
 
+    // `up` profiles (markpass) are keyed apart from the others.
+    let up_expr = crate::dupkey::up_expr(&scan()?.slice(0, 0).collect()?.schema());
     let total = scan()?
         .select([len().alias("n")])
         .collect()?
@@ -72,6 +74,7 @@ pub fn run(opts: &KeyOpts, src: &Path, dest: &Path, dups: &Path) -> Result<(), B
                 col("profile_timestamp").cast(DataType::Int64).alias("_ts"),
                 col("longitude").cast(DataType::Float64).alias("_lon"),
                 col("latitude").cast(DataType::Float64).alias("_lat"),
+                up_expr.clone(),
             ])
             .collect()?;
         let pc = df.column("platform_code")?.str()?;
@@ -80,6 +83,7 @@ pub fn run(opts: &KeyOpts, src: &Path, dest: &Path, dups: &Path) -> Result<(), B
         let ts = df.column("_ts")?.i64()?;
         let lon = df.column("_lon")?.f64()?;
         let lat = df.column("_lat")?.f64()?;
+        let up = df.column("_up")?.bool()?;
         for i in 0..df.height() {
             let id: ProfileId = (pc.get(i).unwrap_or("").to_string(), pn.get(i).unwrap_or(0));
             let rec = profiles.entry(id).or_insert_with(|| {
@@ -87,7 +91,7 @@ pub fn run(opts: &KeyOpts, src: &Path, dest: &Path, dups: &Path) -> Result<(), B
                 let lo = lon.get(i).unwrap_or(f64::NAN);
                 let la = lat.get(i).unwrap_or(f64::NAN);
                 ProfileRec {
-                    key: opts.key(ts_ms, lo, la),
+                    key: opts.key_pass(ts_ms, lo, la, up.get(i).unwrap_or(false)),
                     profile_time: pt.get(i).unwrap_or(f64::NAN),
                     ts_ms,
                     lon: lo,

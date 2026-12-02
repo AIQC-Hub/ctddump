@@ -139,13 +139,13 @@ ctddump report yaml output/header/cora_mo.yaml report/header/cora_mo.yaml.tsv
 
 Clean the merged Parquet from the preparation phase by dropping low-quality
 profiles and restricting the data to the region. Each step reads the previous
-step's output, so the stages chain `dropqc → filter → droppres → dropna`.
+step's output, so the stages chain `dropqc → filter → markpass → dropna`.
 
 Create the output directories:
 
 ```shell
-mkdir -p output/clean/dropqc output/clean/filter output/clean/droppres output/clean/dropna \
-         report/clean/dropqc report/clean/filter report/clean/droppres report/clean/dropna
+mkdir -p output/clean/dropqc output/clean/filter output/clean/markpass output/clean/dropna \
+         report/clean/dropqc report/clean/filter report/clean/markpass report/clean/dropna
 ```
 
 ### 1. Drop profiles with bad profile-level QC
@@ -189,36 +189,39 @@ ctddump filter --mode exclude --min-lon 27 --max-lon 36 --min-lat 41 --max-lat 4
 ctddump filter --mode exclude --min-lon -5.61 --max-lon 0 --min-lat 42 --max-lat 46 output/clean/filter/cora_mo.box2.parquet output/clean/filter/cora_mo.parquet
 ```
 
-### 3. Drop the upcasts of full casts
+### 3. Mark the passes
 
-Drop the upcast levels that `markpres` marked before the merge, and count the
-casts in the data that is kept (see [`droppres`](../commands/droppres.md)).
+Mark every profile `down`, `up` or `mixed` (the `cast_pass` and `mixed_by`
+columns), keeping the upcasts that `markpres` separated before the merge as
+profiles of their own, and count the casts in the data that is kept (see
+[`markpass`](../commands/markpass.md); `--upcast drop` drops the upcasts
+instead).
 
 ```shell
 # NRT MO
-ctddump droppres --report report/clean/droppres/nrt_mo_mo output/clean/filter/nrt_mo_mo.parquet output/clean/droppres/nrt_mo_mo.parquet
+ctddump markpass --pass-report report/clean/markpass/nrt_mo_mo --report report/clean/markpass/nrt_mo_mo.casts output/clean/filter/nrt_mo_mo.parquet output/clean/markpass/nrt_mo_mo.parquet
 
 # NRT GL
-ctddump droppres --report report/clean/droppres/nrt_mo_gl output/clean/filter/nrt_mo_gl.parquet output/clean/droppres/nrt_mo_gl.parquet
+ctddump markpass --pass-report report/clean/markpass/nrt_mo_gl --report report/clean/markpass/nrt_mo_gl.casts output/clean/filter/nrt_mo_gl.parquet output/clean/markpass/nrt_mo_gl.parquet
 
 # CORA MO
-ctddump droppres --report report/clean/droppres/cora_mo output/clean/filter/cora_mo.parquet output/clean/droppres/cora_mo.parquet
+ctddump markpass --pass-report report/clean/markpass/cora_mo --report report/clean/markpass/cora_mo.casts output/clean/filter/cora_mo.parquet output/clean/markpass/cora_mo.parquet
 ```
 
 ### 4. Drop profiles with no usable data
 
 Drop profiles that are entirely NA in any of `temp`, `psal`, or `pres`. This runs
-after `droppres`, so a profile is judged without its upcast.
+after `markpass`, so with `--upcast drop` a profile is judged without its upcast.
 
 ```shell
 # NRT MO
-ctddump dropna output/clean/droppres/nrt_mo_mo.parquet output/clean/dropna/nrt_mo_mo.parquet
+ctddump dropna output/clean/markpass/nrt_mo_mo.parquet output/clean/dropna/nrt_mo_mo.parquet
 
 # NRT GL
-ctddump dropna output/clean/droppres/nrt_mo_gl.parquet output/clean/dropna/nrt_mo_gl.parquet
+ctddump dropna output/clean/markpass/nrt_mo_gl.parquet output/clean/dropna/nrt_mo_gl.parquet
 
 # CORA MO
-ctddump dropna output/clean/droppres/cora_mo.parquet output/clean/dropna/cora_mo.parquet
+ctddump dropna output/clean/markpass/cora_mo.parquet output/clean/dropna/cora_mo.parquet
 ```
 
 ### 5. Summarise the cleaned data
@@ -237,10 +240,10 @@ ctddump report parquet --level platform output/clean/filter/nrt_mo_mo.parquet re
 ctddump report parquet --level platform output/clean/filter/nrt_mo_gl.parquet report/clean/filter/nrt_mo_gl.parquet.tsv
 ctddump report parquet --level platform output/clean/filter/cora_mo.parquet   report/clean/filter/cora_mo.parquet.tsv
 
-# after droppres
-ctddump report parquet --level platform output/clean/droppres/nrt_mo_mo.parquet report/clean/droppres/nrt_mo_mo.parquet.tsv
-ctddump report parquet --level platform output/clean/droppres/nrt_mo_gl.parquet report/clean/droppres/nrt_mo_gl.parquet.tsv
-ctddump report parquet --level platform output/clean/droppres/cora_mo.parquet report/clean/droppres/cora_mo.parquet.tsv
+# after markpass
+ctddump report parquet --level platform output/clean/markpass/nrt_mo_mo.parquet report/clean/markpass/nrt_mo_mo.parquet.tsv
+ctddump report parquet --level platform output/clean/markpass/nrt_mo_gl.parquet report/clean/markpass/nrt_mo_gl.parquet.tsv
+ctddump report parquet --level platform output/clean/markpass/cora_mo.parquet report/clean/markpass/cora_mo.parquet.tsv
 
 # after dropna
 ctddump report parquet --level platform output/clean/dropna/nrt_mo_mo.parquet report/clean/dropna/nrt_mo_mo.parquet.tsv

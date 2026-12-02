@@ -106,8 +106,9 @@ fn build_range_df(
     }
 
     let Some(frame) = acc else { return Ok(None) };
+    let split_up = frame.schema().contains(crate::upcast::COL_SRC_PASS);
     let frame = if config.drop_na_pres { filter_valid_pres(frame.lazy()) } else { frame.lazy() };
-    let df = renumber(frame, config.sort_by_pres).collect()?;
+    let df = renumber(frame, config.sort_by_pres, split_up).collect()?;
     if df.height() == 0 {
         return Ok(None);
     }
@@ -179,9 +180,27 @@ pub(crate) fn collect_parquet_files(src_dir: &Path, pattern: &str) -> Result<Vec
 ///
 /// `observation_no` — 1-based sequential counter within each
 /// `(platform_code, profile_no)` group, in the sorted row order.
-fn renumber(lf: LazyFrame, sort_by_pres: bool) -> LazyFrame {
+///
+/// With `split_up` (the input carries markpres's `src_pass`), whether a row is
+/// an upcast row (`src_pass = up`) is part of the key: the upcast markpres
+/// separated becomes a profile of its own, numbered right after its downcast.
+fn renumber(lf: LazyFrame, sort_by_pres: bool, split_up: bool) -> LazyFrame {
     let mut sort_keys: Vec<&str> =
         vec!["platform_code", "profile_timestamp", "longitude", "latitude"];
+    let key_parts = vec![
+        col("platform_code"),
+        col("profile_timestamp").cast(DataType::String),
+        col("longitude").cast(DataType::String),
+        col("latitude").cast(DataType::String),
+    ];
+    let lf = if split_up {
+        sort_keys.push("_is_up");
+        lf.with_column(
+            col(crate::upcast::COL_SRC_PASS).eq(lit(crate::upcast::Pass::Up.as_str())).fill_null(false).alias("_is_up"),
+        )
+    } else {
+        lf
+    };
     if sort_by_pres {
         sort_keys.push("pres");
     }
@@ -190,20 +209,22 @@ fn renumber(lf: LazyFrame, sort_by_pres: bool) -> LazyFrame {
     // deterministic.
     let sort_opts = SortMultipleOptions::default().with_maintain_order(true);
 
-    lf.sort(sort_keys, sort_opts)
-    .with_column(
-        concat_str(
-            [
-                col("platform_code"),
-                col("profile_timestamp").cast(DataType::String),
-                col("longitude").cast(DataType::String),
-                col("latitude").cast(DataType::String),
-            ],
-            "|",
-            false,
+    let lf = lf.sort(sort_keys, sort_opts)
+    .with_column(concat_str(key_parts, "|", false).alias("_profile_key"));
+    // An upcast's key is its downcast's plus a suffix led by U+0001, which sorts
+    // below every character of a key: the upcast ranks right after its
+    // downcast, and no other profile's rank moves.
+    let lf = if split_up {
+        lf.with_column(
+            when(col("_is_up"))
+                .then(concat_str([col("_profile_key"), lit("\u{1}up")], "", false))
+                .otherwise(col("_profile_key"))
+                .alias("_profile_key"),
         )
-        .alias("_profile_key"),
-    )
+    } else {
+        lf
+    };
+    let lf = lf
     .with_column(
         col("_profile_key")
             .rank(
@@ -226,7 +247,8 @@ fn renumber(lf: LazyFrame, sort_by_pres: bool) -> LazyFrame {
             .cast(DataType::UInt32)
             .alias("observation_no"),
     )
-    .drop(["_profile_key"])
+    .drop(["_profile_key"]);
+    if split_up { lf.drop(["_is_up"]) } else { lf }
 }
 
 /// Per-platform index built by the cheap first pass over the inputs.
@@ -380,7 +402,8 @@ pub fn run_concat_parquet(
         .limit(0)
         .collect()?;
     let empty = if config.renumber {
-        renumber(empty.lazy(), config.sort_by_pres).collect()?
+        let split_up = empty.schema().contains(crate::upcast::COL_SRC_PASS);
+        renumber(empty.lazy(), config.sort_by_pres, split_up).collect()?
     } else {
         empty
     };

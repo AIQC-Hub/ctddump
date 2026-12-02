@@ -15,7 +15,10 @@ Two profiles are **duplicates** when they share the same key, built from:
 
 `platform_code` is deliberately **not** part of the key, so duplicates are
 detected *across platforms*. A profile whose position is NaN or whose timestamp
-is null has no key and is never marked.
+is null has no key and is never marked. When the file has
+[`markpass`](./markpass.md)'s `cast_pass` column, whether a profile is `up` is
+part of the key too: a downcast and its own upcast share platform, time and
+position, but are two passes, not two copies.
 
 The `is_dup` column (Boolean) is `true` for every profile whose key is shared by
 at least one other profile. Two streaming passes bound memory regardless of file

@@ -14,7 +14,7 @@
 - [filter](./commands/filter.md)
 - [dropna](./commands/dropna.md)
 - [dropqc](./commands/dropqc.md)
-- [droppres](./commands/droppres.md)
+- [markpass](./commands/markpass.md)
 - [markdup](./commands/markdup.md)
 - [dedup](./commands/dedup.md)
 - [compare](./commands/compare.md)

@@ -33,8 +33,9 @@ pub enum Commands {
         #[command(subcommand)]
         format: HeaderFormat,
     },
-    /// Check the pressure order of per-file Parquet and mark the upcasts of full
-    /// down-and-up casts (run before `concat convert`; `droppres` drops them)
+    /// Check the pressure order of per-file Parquet and mark which pass each row
+    /// belongs to (run before `concat convert`, which keeps the upcasts apart;
+    /// `markpass` then marks every profile)
     #[command(name = "markpres")]
     Markpres {
         /// Filename glob used when the source is a directory (default: *.parquet)
@@ -50,9 +51,10 @@ pub enum Commands {
         /// Number of files processed in parallel (defaults to all CPU cores)
         #[arg(short, long)]
         threads: Option<usize>,
-        /// Full down-and-up casts: `drop` marks the upcast to be dropped by
-        /// droppres; `keep` marks nothing (both passes are kept and sorted
-        /// together, as in ctddump 0.37.2 and earlier)
+        /// Full down-and-up casts: `drop` finds them and marks their upcasts, which
+        /// `concat` keeps as profiles of their own and `markpass --upcast drop`
+        /// drops; `keep` finds none (both passes are joined and sorted together,
+        /// as in ctddump 0.37.2 and earlier, and only marked)
         #[arg(long, value_enum, value_name = "MODE", default_value_t = crate::upcast::UpcastMode::Drop)]
         upcast: crate::upcast::UpcastMode,
         /// Fewest levels a pass needs to count as a downcast or an upcast
@@ -65,13 +67,18 @@ pub enum Commands {
         /// Smallest rise of an upcast (and descent of a downcast), in dbar
         #[arg(long, value_name = "DBAR", default_value_t = crate::upcast::DEFAULT_MIN_DBAR)]
         min_upcast_dbar: f64,
+        /// Do not split a cast by its records' direction marks (`A` records as the
+        /// upcast) where the pressures do not split it
+        #[arg(long)]
+        no_direction_split: bool,
         /// Write the pressure-order report to <PREFIX>.profiles.tsv, .platforms.tsv
         /// and .summary.tsv
         #[arg(long, value_name = "PREFIX")]
         order_report: Option<PathBuf>,
         /// Write the casts found and the records looked at to <PREFIX>.summary.tsv,
-        /// .profiles.tsv, .platforms.tsv and .measures.tsv, and every record by
-        /// direction mark, stored order and class to .direction.tsv
+        /// .profiles.tsv, .platforms.tsv and .measures.tsv, every record by
+        /// direction mark, stored order and class to .direction.tsv, and the
+        /// records with two or more passes in their stored order to .passes.tsv
         #[arg(long, value_name = "PREFIX")]
         upcast_report: Option<PathBuf>,
         /// Source: a directory of Parquet files (as for `concat convert`) or one file
@@ -80,14 +87,44 @@ pub enum Commands {
         /// file for a single source file. Omit to write the reports only
         dest: Option<PathBuf>,
     },
-    /// Drop the upcast levels that markpres marked, renumber observation_no and
-    /// remove the mark columns
-    #[command(name = "droppres")]
-    Droppres {
+    /// Mark every profile `down`, `up` or `mixed` (passes merged into one
+    /// profile) in the cast_pass and mixed_by columns, and remove markpres's
+    /// columns; with `--upcast drop`, drop the upcasts markpres separated
+    #[command(name = "markpass")]
+    Markpass {
+        /// `keep` keeps the upcasts markpres separated, as `up` profiles; `drop`
+        /// drops them, as ctddump 0.38 to 0.40 did
+        #[arg(long, value_enum, value_name = "MODE", default_value_t = crate::markpass::UpcastAction::Keep)]
+        upcast: crate::markpass::UpcastAction,
+        #[command(flatten)]
+        tests: MarkpassTests,
         /// Write the casts counted in this file to <PREFIX>.summary.tsv,
         /// .profiles.tsv and .platforms.tsv
         #[arg(long, value_name = "PREFIX")]
         report: Option<PathBuf>,
+        /// Write the marks to <PREFIX>.summary.tsv, .platforms.tsv and
+        /// .profiles.tsv (the `up` and `mixed` profiles)
+        #[arg(long, value_name = "PREFIX")]
+        pass_report: Option<PathBuf>,
+        /// Source Parquet file (merged from per-file Parquet marked by markpres)
+        src: PathBuf,
+        /// Output Parquet file
+        dest: PathBuf,
+    },
+    /// The same as `markpass --upcast drop` (ctddump 0.38 to 0.40): drop the
+    /// upcasts markpres separated, and mark the profiles
+    #[command(name = "droppres")]
+    Droppres {
+        #[command(flatten)]
+        tests: MarkpassTests,
+        /// Write the casts counted in this file to <PREFIX>.summary.tsv,
+        /// .profiles.tsv and .platforms.tsv
+        #[arg(long, value_name = "PREFIX")]
+        report: Option<PathBuf>,
+        /// Write the marks to <PREFIX>.summary.tsv, .platforms.tsv and
+        /// .profiles.tsv (the `up` and `mixed` profiles)
+        #[arg(long, value_name = "PREFIX")]
+        pass_report: Option<PathBuf>,
         /// Source Parquet file (merged from marked per-file Parquet)
         src: PathBuf,
         /// Output Parquet file
@@ -922,5 +959,53 @@ mod tests {
         let mut cfg = CoraConfig::cora();
         cora_args(None, None, false, false, false, false, Some("CO_*.nc")).apply_to(&mut cfg);
         assert_eq!(cfg.pattern.as_deref(), Some("CO_*.nc"));
+    }
+}
+
+/// The settings of tests 2 and 3 of `markpass` (test 1 is markpres's).
+#[derive(clap::Args, Debug, Clone, PartialEq)]
+pub struct MarkpassTests {
+    /// Repeated pressures: smallest share of the levels (with a temperature)
+    /// that repeat a pressure with a different temperature
+    #[arg(long, value_name = "FRACTION", default_value_t = crate::passes::DEFAULT_REPEAT_MIN_SHARE)]
+    pub repeat_min_share: f64,
+    /// Repeated pressures: fewest such levels
+    #[arg(long, value_name = "N", default_value_t = crate::passes::DEFAULT_REPEAT_MIN_LEVELS)]
+    pub repeat_min_levels: usize,
+    /// Repeated pressures: smallest temperature difference, in degrees C
+    #[arg(long, value_name = "DEGC", default_value_t = crate::passes::DEFAULT_REPEAT_MIN_DIFF)]
+    pub repeat_min_diff: f64,
+    /// Repeated pressures: run the test on `up` profiles too (one upcast is one
+    /// stored pass, and densely sampled climbs share pressures)
+    #[arg(long)]
+    pub repeat_up: bool,
+    /// Interleaved passes: smallest offset of a level from its neighbours (a),
+    /// for temperature and salinity alike
+    #[arg(long, value_name = "VALUE", default_value_t = crate::passes::DEFAULT_ZIGZAG_MIN_OFFSET)]
+    pub zigzag_min_offset: f64,
+    /// Interleaved passes: fewest levels in a run (m)
+    #[arg(long, value_name = "N", default_value_t = crate::passes::DEFAULT_ZIGZAG_MIN_RUN)]
+    pub zigzag_min_run: usize,
+    /// Interleaved passes: largest smoothness of a run (c)
+    #[arg(long, value_name = "RATIO", default_value_t = crate::passes::DEFAULT_ZIGZAG_MAX_SMOOTHNESS)]
+    pub zigzag_max_smoothness: f64,
+}
+
+impl MarkpassTests {
+    pub fn repeat(&self) -> crate::passes::RepeatConfig {
+        crate::passes::RepeatConfig {
+            min_share: self.repeat_min_share,
+            min_levels: self.repeat_min_levels,
+            min_diff: self.repeat_min_diff,
+            up: self.repeat_up,
+        }
+    }
+
+    pub fn zigzag(&self) -> crate::passes::ZigzagConfig {
+        crate::passes::ZigzagConfig {
+            min_offset: self.zigzag_min_offset,
+            min_run: self.zigzag_min_run,
+            max_smoothness: self.zigzag_max_smoothness,
+        }
     }
 }

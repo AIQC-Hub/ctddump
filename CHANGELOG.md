@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-02
+
+### Added
+- Every profile is marked as a downcast, an upcast, or mixed (two or more passes of a cast in one profile), and nothing beyond the 0.37 filters is dropped by default. The cleaned and de-duplicated files gain two columns after `direction`: `cast_pass` (`down`, `up` or `mixed`, the same on every row of a profile) and `mixed_by` (for `mixed`, the tests that found it: `stored`, `repeat`, `zigzag`, joined by `+`). Mixed profiles are kept whole and only marked: sorting them by pressure does not make a valid profile
+  - `markpass` command (in `droppres`'s place in the pipeline, after `dropqc` and `filter`, before `dropna`): marks the profiles and removes `markpres`'s columns. `--upcast keep` (default) keeps the upcasts `markpres` separated as `up` profiles; `--upcast drop` drops them as 0.38 to 0.40 did. `--pass-report PREFIX` writes the marks (`.summary.tsv`, `.platforms.tsv`, and `.profiles.tsv` for every up and mixed profile with the tests' measures); `--report PREFIX` writes the cast counts `droppres --report` wrote
+  - Three tests for `mixed`: `stored` (`markpres`, on each record's stored order: two or more passes, cut at every turn of at least `max(0.5 × range, 5 dbar)` and of at least 5 levels each, other than a downcast followed by an upcast); `repeat` (after the sort: levels repeating a pressure with a temperature 0.01 °C or more apart, at least 10% of the levels and at least 5); `zigzag` (after the sort: two passes on different levels alternating, a = 0.02, m = 10, c = 0.5, on temperature and salinity apart). The settings of the last two are options (`--repeat-min-share`, `--repeat-min-levels`, `--repeat-min-diff`, `--zigzag-min-offset`, `--zigzag-min-run`, `--zigzag-max-smoothness`); tests 2 and 3 are ports of nrtqc-diff's reference (A20) and mark exactly its profiles on the 0.40 data. `repeat` is not run on `up` profiles, whose densely sampled glider climbs share pressures within one pass; `--repeat-up` runs it on them too
+  - `markpres` adds a sixth column, `src_pass` (`down`, `up`, `mixed` or `whole`), and `--upcast-report` writes `<prefix>.passes.tsv`, the records whose stored order holds two or more passes
+  - A group of a `D` record and an `A` record of one time and position that the pressures cannot tell apart (an upcast already sorted by depth at the source) is split by the marks, the `A` records forming the upcast (case `split_by_mark`, outcomes `mark_up`/`mark_down`; the cast summaries gain `n_split_by_mark`). `markpres --no-direction-split` turns this off
+  - `clean_data.sh --upcast keep|drop` (default `keep`); the stage is `clean/markpass` (`droppres` is accepted as the command name)
+  - `report parquet` counts `up_profiles` and `mixed_profiles` (global and platform levels) and lists `cast_pass` and `mixed_by` (profile level) when the file has them
+  - `report summary`: the cleaning stage is **Mark passes**, with the profiles by mark and test and the platforms with the most mixed profiles beside the cast tables, worded for upcasts kept apart or dropped. Report trees from 0.38 to 0.40 (`clean/droppres/`) are still read
+
+### Changed
+- `concat convert` keeps the upcast `markpres` separated (rows with `src_pass = up`) as a profile of its own, with its downcast's platform, time and position and the next `profile_no`; no other profile's number moves. On unmarked files the merge is unchanged
+- `markdup` and `dedup` key an `up` profile apart when the file has `cast_pass`, so a downcast and its own upcast are not duplicates of each other
+- A full cast stays whole (marked `mixed` by `stored`) when keeping its upcast apart would leave it without a variable the downcast has, since `dropna` would drop that part
+- `droppres` is now `markpass --upcast drop`: with `markpres --no-direction-split` its data is that of 0.40 plus the two mark columns (`profile_no` can differ where upcasts were numbered before being dropped)
+
 ## [0.40.0] - 2026-11-30
 
 ### Added
@@ -440,7 +458,8 @@
 
 Initial import.
 
-[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.40.0...HEAD
+[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.41.0...HEAD
+[0.41.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.37.2...v0.38.0
