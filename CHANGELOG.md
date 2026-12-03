@@ -5,7 +5,7 @@
 Needs a rerun from the NetCDF (`convert_data.sh all`, then clean, dedup, compare and summary): `convert` changed.
 
 ### Added
-- `convert` treats Sea-Bird's bad value, exactly -9.99e-29 (as float32 or float64), in temperature and salinity as missing, so `dropna` handles those levels as any missing value (asked for by nrtqc-diff: about 46,000 levels in 0.42, some flagged good). A new level column `bad_value` names the variables that held it (`temp`, `psal`, `pres`, `deph`, joined by `+`); pressure and depth keep the value and are only named. A level that held it is kept by `convert` even when nothing else is left, so it is counted
+- `convert` treats Sea-Bird's bad value, exactly -9.99e-29 (as float32 or float64), in temperature and salinity as missing: the levels stay with those values missing, and `dropna` drops a profile left with no temperature or no salinity (asked for by nrtqc-diff: about 46,000 levels in 0.42, some flagged good). A new level column `bad_value` names the variables that held it (`temp`, `psal`, `pres`, `deph`, joined by `+`); pressure and depth keep the value and are only named. A level that held it is kept by `convert` even when nothing else is left, so it is counted
 - `report bad-values SRC [DEST]`: per platform, variable and input flag, the levels and profiles that held the value. `convert_data.sh` writes it as `report/convert/<stem>.bad_values.tsv`
 
 ### Changed

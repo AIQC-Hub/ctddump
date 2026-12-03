@@ -166,8 +166,11 @@ GL and CORA (table T10), to confirm this on the Mediterranean copy.
 ## Request 5: Sea-Bird's bad value
 
 `convert` now treats exactly -9.99e-29 (as float32 or float64) in temperature
-and salinity as missing. `dropna` then handles those levels as any missing
-value. A new level column `bad_value` names the variables that held it
+and salinity as missing. The levels stay, with those values missing: no step
+of ctddump drops single levels. `dropna` drops a profile left with no
+temperature or no salinity at all (likely the one-level EHUU and FKJB
+profiles). DYFAMED:34 keeps its 17,738 levels at pressure 0, now missing, and
+`obs_dup` marks them as repeated levels. A new level column `bad_value` names the variables that held it
 (`temp`, `psal`, `pres`, `deph`, joined by `+`). Pressure and depth keep the
 value and are only named there.
 

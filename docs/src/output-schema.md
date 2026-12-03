@@ -26,9 +26,9 @@ from different sources can be merged directly.
 Some producers store -9.99e-29, Sea-Bird's marker for a bad value, as data. It
 is not the files' fill value, so before 0.43.1 it passed as a number (0 to any
 range test), sometimes flagged good. From 0.43.1 `convert` treats exactly this
-value (as float32 or float64) in temperature and salinity as missing, so
-[`dropna`](./commands/dropna.md) handles those levels as it handles any missing
-value, and names the variable in `bad_value`. In pressure and depth it is only
+value (as float32 or float64) in temperature and salinity as missing, and
+names the variable in `bad_value`. The levels stay; [`dropna`](./commands/dropna.md)
+drops a profile left with no temperature or no salinity. In pressure and depth it is only
 named. [`report bad-values`](./commands/report.md#report-bad-values) lists the
 levels per platform and input flag.
 
