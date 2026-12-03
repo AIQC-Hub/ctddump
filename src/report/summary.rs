@@ -64,7 +64,12 @@ pub struct Opts<'a> {
 /// Assemble the summary page for `stem` and write it to `o.output` (or stdout).
 pub fn run(stem: &str, o: Opts) -> Result<(), Box<dyn Error>> {
     let paths = StemPaths::new(stem, o.report_dir, o.out_dir);
-    let sections = build_sections(&paths, stem)?;
+    let mut sections = build_sections(&paths, stem)?;
+    for sec in &mut sections {
+        for f in &mut sec.files {
+            *f = short_path(f, o.report_dir, o.out_dir);
+        }
+    }
     let title = o.title.map_or_else(|| format!("Summary: {stem}"), str::to_string);
 
     let page = match o.format {
@@ -305,36 +310,26 @@ const DESC_PRES_ORDER_PLATFORMS: &str = "The 10 platforms with the most such pro
 /// The Pressure order section lists at most this many platforms.
 const PRES_ORDER_TOP: usize = 10;
 
-const DESC_UPCAST: &str = "Each profile is marked down, up or mixed. A mixed profile holds two or more passes of a \
-    cast, which sorting by pressure cannot separate. Mixed profiles are kept and marked, not \
-    fixed. The upcast of a full down-and-up cast is split off as a profile of its own, or \
-    dropped if the pipeline asks for it. Counts are after the QC and region filters.";
+const DESC_UPCAST: &str = "Marks each profile as down, up or mixed (two or more passes in one profile). Mixed \
+    profiles are kept, not fixed. The upcast of a full cast becomes a profile of its own.";
 
-const DESC_UPCAST_CASES: &str = "Full casts by how they were found: in one record, over several records, or by the \
-    direction marks when the pressures cannot tell. Groups with upcast records only, and \
-    casts kept whole, have no upcast to split off.";
+const DESC_UPCAST_CASES: &str = "How the full casts were found.";
 
-const DESC_UPCAST_LARGEST: &str = "The 10 casts with the largest upcasts, to check by hand.";
+const DESC_UPCAST_LARGEST: &str = "The 10 largest upcasts, to check by hand.";
 
 /// The Full casts section lists at most this many of the largest casts.
 const UPCAST_TOP: usize = 10;
 
-const DESC_UPCAST_PLATFORMS: &str = "The 10 platforms with the most upcast levels. The cast reports list them all.";
+const DESC_UPCAST_PLATFORMS: &str = "The 10 platforms with the most upcast levels.";
 
-const DESC_PASSES: &str = "Profiles by mark, and the tests that found the mixed ones. Stored order: the file stores \
-    the levels going down and up more than once. Repeated pressures: many pressures appear \
-    twice with different values. Interleaved: the levels zigzag between two passes. Two \
-    branches: the levels lie on two smooth lines. Dense: far more levels than usual for the \
-    platform, unevenly spaced. A profile can be found by several tests.";
+const DESC_PASSES: &str = "Stored order: stored going down and up. Repeated pressures: same pressure, different \
+    values. Interleaved: zigzags between two passes. Two branches: two smooth lines. Dense: \
+    too many levels for the platform. A profile can fail several tests.";
 
-const DESC_PASS_ISSUES: &str = "Profiles whose passes the file does not describe. Every mixed profile is an error, \
-    because one direction mark cannot describe two passes. A down or up profile gets a \
-    warning when it has more than one mark, when its mark points the wrong way (A on a \
-    downcast, D on an upcast), or when an upcast has no A or D. A profile can have several \
-    reasons.";
+const DESC_PASS_ISSUES: &str = "Every mixed profile is an error. A down or up profile is a warning when its direction \
+    marks are wrong or missing.";
 
-const DESC_PASSES_PLATFORMS: &str = "The 10 platforms with the most mixed profiles. The marks report lists every up and mixed \
-    profile.";
+const DESC_PASSES_PLATFORMS: &str = "The 10 platforms with the most mixed profiles.";
 
 const DESC_DATA_MODE: &str = "Observations by data mode for each parameter: real-time (R), adjusted (A) or delayed \
     mode (D). Unknown means the file gives no data mode.";
@@ -1686,6 +1681,16 @@ pub(super) fn path_str(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
+/// A report path as the page shows it: relative to the report or output root it
+/// was found under, so the page stays short and does not show the local paths.
+fn short_path(f: &str, report_dir: &Path, out_dir: &Path) -> String {
+    let p = Path::new(f);
+    [report_dir, out_dir]
+        .iter()
+        .find_map(|root| p.strip_prefix(root).ok())
+        .map_or_else(|| f.to_string(), path_str)
+}
+
 // ── Renderers ─────────────────────────────────────────────────────────────────
 
 pub(super) fn render_md(title: &str, notes: &[String], sections: &[Section]) -> String {
@@ -1704,11 +1709,9 @@ pub(super) fn render_md(title: &str, notes: &[String], sections: &[Section]) -> 
         if !sec.desc.is_empty() {
             s.push_str(&format!("{}\n\n", sec.desc));
         }
-        for f in &sec.files {
-            s.push_str(&format!("- File: `{f}`\n"));
-        }
         if !sec.files.is_empty() {
-            s.push('\n');
+            let list: Vec<String> = sec.files.iter().map(|f| format!("`{f}`")).collect();
+            s.push_str(&format!("Files: {}\n\n", list.join(", ")));
         }
         for t in &sec.tables {
             if let Some(title) = &t.title {
@@ -1742,7 +1745,7 @@ pub(super) fn render_html(title: &str, notes: &[String], sections: &[Section]) -
          th,td{border:1px solid #ccc;padding:.35rem .7rem;text-align:left}\n\
          th{background:#f2f2f2}\n\
          td:nth-child(n+2){text-align:right;font-variant-numeric:tabular-nums}\n\
-         .files{color:#555;font-size:.9em;list-style:none;padding-left:0}\n\
+         .files{color:#555;font-size:.9em;margin:.3rem 0}\n\
          .files code{background:#f5f5f5;padding:.1em .3em;border-radius:3px}\n\
          .tabletitle{font-weight:600;margin:.5rem 0 .2rem}\n\
          .desc{margin:.5rem 0;max-width:48rem}\n\
@@ -1767,11 +1770,8 @@ pub(super) fn render_html(title: &str, notes: &[String], sections: &[Section]) -
             b.push_str(&format!("<p class=\"desc\">{}</p>\n", esc(&sec.desc)));
         }
         if !sec.files.is_empty() {
-            b.push_str("<ul class=\"files\">\n");
-            for f in &sec.files {
-                b.push_str(&format!("<li>File: <code>{}</code></li>\n", esc(f)));
-            }
-            b.push_str("</ul>\n");
+            let list: Vec<String> = sec.files.iter().map(|f| format!("<code>{}</code>", esc(f))).collect();
+            b.push_str(&format!("<p class=\"files\">Files: {}</p>\n", list.join(", ")));
         }
         for t in &sec.tables {
             if let Some(title) = &t.title {

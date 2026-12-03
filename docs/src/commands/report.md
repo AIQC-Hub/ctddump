@@ -96,7 +96,9 @@ produced. It does not scan any Parquet itself, it aggregates the small per-stage
 report TSVs, so it is instant.
 
 Given a stem, the source files are **auto-located** at their standard pipeline
-paths under `--report-dir` (default `report`) and `--out-dir` (default `output`):
+paths under `--report-dir` (default `report`) and `--out-dir` (default `output`).
+Each section names the files it read on one line, relative to those two
+directories:
 
 | Section | Source file(s) |
 |---------|----------------|
