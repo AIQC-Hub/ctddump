@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- The summary pages explain each section in a few short, plain sentences instead of long paragraphs. The Mark passes section names all five tests in one line each. The Direction marks section now says that `markpres` uses the marks to split a full cast whose pressures cannot tell the passes apart (it said they were never used). The site's front page, its README and the per-product notes from `summary_data.sh` are shorter too
+
 ## [0.42.0] - 2026-12-02
 
 ### Added

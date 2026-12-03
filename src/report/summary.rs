@@ -286,142 +286,99 @@ pub(super) struct Section {
 // Generic across every region and dataset; anything region- or product-specific
 // belongs in a `--note` passed by the caller.
 
-const DESC_FILES: &str = "Coverage of the core measurement variables and the two profile-level \
-    QC flags across the source NetCDF files. A file counts as having one if the variable is \
-    present, regardless of how many of its values are valid. \"Extra parameters\" lists the \
-    non-core variables seen in any file.";
+const DESC_FILES: &str = "Which source files have the main variables and the profile QC flags. A file counts if it \
+    has the variable, even when all its values are missing. \"Extra parameters\" lists the \
+    other variables found.";
 
-const DESC_CONVERT: &str = "Counts after converting the source NetCDF files to Parquet and merging \
-    them into one file. The merge sorts each profile's observations by increasing pressure and drops \
-    observations without a pressure value (a profile with no pressure at all is dropped with them). \
-    The upcast of a full down-and-up cast, found in the stored order before the merge, is kept apart \
-    as a profile of its own (see Mark passes). No other profile is dropped yet. These are the \"original\" numbers every later stage is compared \
-    against.";
+const DESC_CONVERT: &str = "Counts after converting the source files and merging them into one file. The merge sorts \
+    each profile by pressure and drops levels with no pressure. The upcast of a full \
+    down-and-up cast becomes a profile of its own (see Mark passes). Later stages are \
+    compared with these numbers.";
 
-const DESC_PRES_ORDER: &str = "Checks, before the merge, that pressure increases along each profile \
-    in the order the source file stores it. A profile is counted when its pressure steps down between \
-    two observations; missing pressures are skipped and a repeated pressure is fine. \"Reversed\" \
-    profiles are stored from the bottom up, which the merge's sort by pressure puts right; \
-    \"non-monotonic\" ones go both up and down, which can mean loops, spikes or misplaced levels, and \
-    the sort hides them. Shares are of the profiles, platforms and files checked; profiles without \
-    any pressure are not checked (the merge drops them). Nothing is removed here.";
+const DESC_PRES_ORDER: &str = "Checks that pressure increases along each profile, in the order the file stores it. \
+    \"Reversed\" profiles are stored from the bottom up; sorting by pressure fixes them. \
+    \"Non-monotonic\" profiles go up and down, which can mean loops or spikes; sorting hides \
+    this. Nothing is removed here.";
 
-const DESC_PRES_ORDER_PLATFORMS: &str = "The platforms with the most such profiles, at most 10; the \
-    full list, and every profile with its time and position, are in the pressure-order reports.";
+const DESC_PRES_ORDER_PLATFORMS: &str = "The 10 platforms with the most such profiles. The pressure-order reports list them all.";
 
 /// The Pressure order section lists at most this many platforms.
 const PRES_ORDER_TOP: usize = 10;
 
-const DESC_UPCAST: &str = "Every profile is marked as a downcast, an upcast, or mixed: two or more \
-    passes of a cast in one profile, which sorting by pressure cannot make right. Mixed profiles are \
-    kept whole and only marked (the `cast_pass` and `mixed_by` columns); nothing is repaired. Three \
-    tests find them: the stored order of a source record goes down and up more than once (stored); \
-    many levels repeat a pressure with a different temperature (repeated pressures); or the sorted \
-    levels alternate between two smooth passes (interleaved passes). Full CTD casts, a downcast to \
-    depth followed by an upcast back to the surface, are found in each file's stored order before \
-    the merge, which would interleave the two passes, and their upcast is kept apart as a profile of \
-    its own (or dropped, when the pipeline asks for it). A cast is found in one record (the levels \
-    after the deepest one form the upcast), split over records of the same file, platform, time and \
-    position, or, where the pressures cannot tell the passes apart, split by the records' direction \
-    marks (A for the upcast). A cast stays whole, and mixed, when one of its passes would be left \
-    without the temperature or salinity the other has (dropping all-NA profiles would drop it). A \
-    pass counts when it has at least the minimum number of levels and spans at least the minimum \
-    share of the record's pressure range and the minimum number of decibars. The stage runs after \
-    the QC and region filters, so the counts are those of the data that is kept.";
+const DESC_UPCAST: &str = "Each profile is marked down, up or mixed. A mixed profile holds two or more passes of a \
+    cast, which sorting by pressure cannot separate. Mixed profiles are kept and marked, not \
+    fixed. The upcast of a full down-and-up cast is split off as a profile of its own, or \
+    dropped if the pipeline asks for it. Counts are after the QC and region filters.";
 
-const DESC_UPCAST_CASES: &str = "The casts by how they were found. \"Records\" counts the source \
-    records of these casts, \"Upcast records\" those that form the upcast on their own, and the levels \
-    are split between the downcast and the upcast. An upcast-only group, and a cast kept whole, have \
-    no separate upcast.";
+const DESC_UPCAST_CASES: &str = "Full casts by how they were found: in one record, over several records, or by the \
+    direction marks when the pressures cannot tell. Groups with upcast records only, and \
+    casts kept whole, have no upcast to split off.";
 
-const DESC_UPCAST_LARGEST: &str = "The casts with the largest upcasts, at most 10, for checking by \
-    hand: the source file, its records (the upcast records in the next column), the time, and the \
-    pressure range of the downcast.";
+const DESC_UPCAST_LARGEST: &str = "The 10 casts with the largest upcasts, to check by hand.";
 
 /// The Full casts section lists at most this many of the largest casts.
 const UPCAST_TOP: usize = 10;
 
-const DESC_UPCAST_PLATFORMS: &str = "The platforms with the most upcast levels, at most 10; the full \
-    list, and every cast with its records, time and position, are in the cast reports.";
+const DESC_UPCAST_PLATFORMS: &str = "The 10 platforms with the most upcast levels. The cast reports list them all.";
 
-const DESC_PASSES: &str = "Profiles by mark after this stage. A mixed profile can be found by more \
-    than one test, so the test counts can add up to more than the mixed profiles.";
+const DESC_PASSES: &str = "Profiles by mark, and the tests that found the mixed ones. Stored order: the file stores \
+    the levels going down and up more than once. Repeated pressures: many pressures appear \
+    twice with different values. Interleaved: the levels zigzag between two passes. Two \
+    branches: the levels lie on two smooth lines. Dense: far more levels than usual for the \
+    platform, unevenly spaced. A profile can be found by several tests.";
 
-const DESC_PASS_ISSUES: &str = "Profiles whose passes a user cannot tell apart from the file \
-    (`pass_severity`, `pass_reason`). Every mixed profile is an error: one direction mark per record \
-    cannot describe two passes, and the reason says how the file marks it (no direction variable, \
-    fill value, U, one A or D for several passes, several marks). A down or up profile is a warning \
-    when its rows carry several marks, when a down profile is marked A or an up profile D, or when an \
-    up profile has no A or D. A profile can have several reasons.";
+const DESC_PASS_ISSUES: &str = "Profiles whose passes the file does not describe. Every mixed profile is an error, \
+    because one direction mark cannot describe two passes. A down or up profile gets a \
+    warning when it has more than one mark, when its mark points the wrong way (A on a \
+    downcast, D on an upcast), or when an upcast has no A or D. A profile can have several \
+    reasons.";
 
-const DESC_PASSES_PLATFORMS: &str = "The platforms with the most mixed profiles, at most 10; every up \
-    and mixed profile, with the tests' measures, is in the marks report.";
+const DESC_PASSES_PLATFORMS: &str = "The 10 platforms with the most mixed profiles. The marks report lists every up and mixed \
+    profile.";
 
-const DESC_DATA_MODE: &str = "Observations per data mode for each parameter: real-time (R), \
-    adjusted in real time (A), or delayed mode (D), as recorded in the source files. Percentages \
-    are shares of all observations. Unknown counts observations with no data mode: a fill value in \
-    the source file, a file without data-mode information, or a parameter the file does not have.";
+const DESC_DATA_MODE: &str = "Observations by data mode for each parameter: real-time (R), adjusted (A) or delayed \
+    mode (D). Unknown means the file gives no data mode.";
 
-const DESC_CLEANING: &str = "Stages that drop whole profiles that are unusable or out of scope, and \
-    the upcast levels of full casts. They run in the order below, each on the output of the previous one, so the counts fall \
-    monotonically.";
+const DESC_CLEANING: &str = "These stages drop profiles that are unusable or outside the region. Each runs on the \
+    output of the one before, so the counts never go up.";
 
-const DESC_DROPQC: &str = "Drops whole profiles whose profile-level quality flags are bad. \
-    A profile is kept only if both its time and position QC are good (flag 1) or absent. Many \
-    files ship no profile-level QC, and those profiles are kept.";
+const DESC_DROPQC: &str = "Drops profiles whose time or position QC flag is bad. Profiles with good flags (1) or no \
+    flags are kept.";
 
-const DESC_DROPNA: &str = "Drops whole profiles that carry no valid measurement at all in any one \
-    of temperature, salinity, or pressure. A profile is kept only if each of the three has at \
-    least one valid observation.";
+const DESC_DROPNA: &str = "Drops profiles with no valid temperature, no valid salinity, or no valid pressure.";
 
-const DESC_FILTER: &str = "Keeps only the profiles whose position falls inside the region's \
-    bounding box. A profile with a missing position counts as outside and is dropped.";
+const DESC_FILTER: &str = "Keeps the profiles inside the region's bounding box. Profiles with no position are \
+    dropped.";
 
-const DESC_BBOX: &str = "Geographic extent of the profiles that survived the filter, in decimal \
-    degrees. The \"Original\" column, when present, is the extent of the converted data before any \
-    cleaning stage ran, so the two columns show how much the bounding box tightened. Profiles with \
-    a missing position are ignored.";
+const DESC_BBOX: &str = "The area the kept profiles cover, in degrees. \"Original\" is the area before cleaning.";
 
-const DESC_DEDUP: &str = "Stages that find and remove profiles measuring the same time and place. \
-    Profiles match on date and rounded longitude/latitude. The platform is not part of the key, \
-    so duplicates are found across platforms as well as within one.";
+const DESC_DEDUP: &str = "These stages find profiles taken at the same time and place, and keep one of each. \
+    Profiles match on date and rounded position, across all platforms.";
 
-const DESC_MARKDUP: &str = "Flags every profile that shares its (date, position) key with at least \
-    one other. Nothing is removed here, so the counts match the previous stage; \"Duplicate \
-    profiles\" is the pool the next stage picks a survivor from.";
+const DESC_MARKDUP: &str = "Marks every profile that shares its date and position with another. Nothing is removed \
+    here.";
 
-const DESC_DUPS_WITHIN: &str = "Duplicate groups whose profiles all carry the same platform code: \
-    one platform reporting the same cast more than once. Percentages are shares of all duplicate \
-    profiles.";
+const DESC_DUPS_WITHIN: &str = "Duplicates under one platform code: a platform reporting the same cast more than once.";
 
-const DESC_DUPS_ACROSS: &str = "Duplicate groups whose profiles carry two or more different \
-    platform codes: the same cast reaching the archive under more than one platform, typically \
-    via overlapping products. Percentages are shares of all duplicate profiles.";
+const DESC_DUPS_ACROSS: &str = "Duplicates under different platform codes: the same cast stored under more than one \
+    code.";
 
-const DESC_GROUP_SIZES: &str = "How many profiles each duplicate group holds. A group of 2 is a \
-    cast recorded twice; larger groups are the same cast repeated more often. Sizes above 10 are \
-    pooled into the final row.";
+const DESC_GROUP_SIZES: &str = "How many profiles each duplicate group holds. Groups larger than 10 are counted in the \
+    last row.";
 
-const DESC_REMOVE_DUPS: &str = "Keeps one profile per duplicate key and drops the rest. The \
-    survivor is the profile with the most observations, with ties broken by first appearance. \
-    Profiles with no key (missing time or position) are never treated as duplicates and \
-    always survive.";
+const DESC_REMOVE_DUPS: &str = "Keeps one profile of each duplicate group: the one with the most observations (the first \
+    one on a tie). Profiles with no time or position are always kept.";
 
-const DESC_COMPARE: &str = "How this product compares with the other products covering the same \
-    region. Each other product is measured with this one as the reference: how many of this product's \
-    platforms and profiles it also holds, with profiles matched on date and rounded \
-    longitude/latitude. Coverage is one-directional, so a product that contains this one covers it \
-    fully while this one covers only part of it.";
+const DESC_COMPARE: &str = "How much of this product the other products in the region also hold. Profiles match on \
+    date and rounded position. Coverage goes one way: a larger product can hold all of this \
+    one, while this one holds only part of it.";
 
-const DESC_COMPARE_TOTALS: &str = "This product's own totals, the denominators the coverage below is \
-    measured against. \"Profiles without a key\" have a missing time or position, so they can never \
-    be matched and are counted against coverage.";
+const DESC_COMPARE_TOTALS: &str = "The totals the shares below are based on. Profiles without a key have no time or \
+    position, so they never match.";
 
-const DESC_COMPARE_COVERAGE: &str = "One row per other product. \"Platform coverage\" is the share of \
-    this product's platforms the other also has; \"Profile coverage\" the share of its profiles. Among \
-    the profiles found in both, \"Same obs\" carry the same number of observations in each product and \
-    \"Diff obs\" differ, which separates the same profiles cleaned differently from genuinely different \
-    ones; \"Obs agreement\" is the share of matched profiles that are the same.";
+const DESC_COMPARE_COVERAGE: &str = "One row per other product: the share of this product's platforms and profiles it also \
+    has. Of the profiles in both, \"Same obs\" have the same number of observations in each \
+    product and \"Diff obs\" do not. \"Obs agreement\" is the share that are the same.";
 
 // ── Section assembly ──────────────────────────────────────────────────────────
 
@@ -779,23 +736,19 @@ fn pres_order_section(p: &StemPaths) -> Result<Option<Section>, Box<dyn Error>> 
 
 // ── Direction marks ───────────────────────────────────────────────────────────
 
-const DESC_DIRECTION: &str = "The direction mark each source record carries in the file \
-    (`DIRECTION`: A ascending, D descending, U unknown), set against the order of its stored \
-    pressures: a record is stored going down when its last pressure is deeper than its first, going \
-    up when it is shallower, and flat when they are equal. A mark disagrees when an A record is \
-    stored going down or a D record going up. ctddump reports the marks but never uses them: which \
-    pass of a full cast is kept is decided from the pressures. The counts are over whole source \
-    files, before the QC and region filters; a record is one profile of one file, before the merge.";
+const DESC_DIRECTION: &str = "The direction mark of each source record (A: going up, D: going down, U: unknown), \
+    compared with the order of its stored pressures. A mark disagrees when an A record is \
+    stored going down, or a D record going up. ctddump uses the marks only to split a full \
+    cast whose pressures cannot tell the passes apart. Counts cover whole source files, \
+    before any filter.";
 
-const DESC_DIRECTION_FILES: &str = "Source files with and without a direction variable. A \
-    record of a file with the variable can still hold the fill value in its cell.";
+const DESC_DIRECTION_FILES: &str = "Source files with and without a direction variable. A file with the variable can still \
+    have records with a fill value.";
 
-const DESC_DIRECTION_STORED: &str = "Each mark against the stored order. \"Disagree\" is the A \
-    records stored going down and the D records stored going up, as a share of the records with \
-    that mark.";
+const DESC_DIRECTION_STORED: &str = "Each mark against the stored order. \"Disagree\" is the share of A records stored going \
+    down, and of D records stored going up.";
 
-const DESC_DIRECTION_PLATFORMS: &str = "The platforms with the most records whose mark disagrees \
-    with the stored order, at most 10; every platform is in the direction report.";
+const DESC_DIRECTION_PLATFORMS: &str = "The 10 platforms with the most disagreeing records. The direction report lists them all.";
 
 /// The Direction marks section lists at most this many platforms.
 const DIRECTION_TOP: usize = 10;
