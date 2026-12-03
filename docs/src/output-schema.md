@@ -33,6 +33,33 @@ files), four more columns follow `direction`, and the two source columns of
 | `src_profile_no` | `u32` | the record's `profile_no` in the per-file Parquet, before the merge renumbered it |
 | `src_observation_no` | `u32` | the level's position in that record as the source file stores it |
 
+From 0.43, `markpass` also writes per-profile facts after `pass_reason`, the
+same on every row of a profile. A fact that cannot be measured is null.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `temp_resolution`, `psal_resolution` | `f32` | the resolution the values are stored at: the smallest step between distinct values, at least 0.0001 (0.1 for coarse Baltic profiles) |
+| `n_pres` | `u32` | distinct pressures |
+| `pres_density` | `f32` | distinct pressures per dbar of span |
+| `pres_density_ratio` | `f32` | `pres_density` over the platform's median (the `dense` test); null when the platform has too few profiles for a median, or its code is skipped (`SHIP`) |
+| `pres_irregularity` | `f32` | how irregular the pressure steps are (the `dense` test) |
+| `pres_source` | `String` | where the pressure came from: `PRES`, `DEPH` (converted from depth), or `PRES+DEPH`; null without `pres_conv` |
+| `branches_temp_sep`, `branches_temp_ratio`, `branches_temp_switch` | `f32` | the `branches` test's measures on temperature: separation, roughness over separation, share of steps that change branch; null for `up` profiles and short ones |
+| `branches_psal_sep`, `branches_psal_ratio`, `branches_psal_switch` | `f32` | the same on salinity |
+
+The `branches` measures show how close a profile came to being marked; see
+[`markpass`](./commands/markpass.md) for the thresholds.
+
+From [`markdup`](./commands/markdup.md) on, four columns follow, also the same
+on every row of a profile:
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `is_dup` | `bool` | the profile is in a duplicate group; `false` after `dedup` |
+| `dup_group` | `u32` | the group's id; null outside a group |
+| `dup_reason` | `String` | `record`, `key`, `values`, joined by `+` (from 0.43) |
+| `dup_keep` | `bool` | `dedup` keeps the profile (from 0.43) |
+
 Pressure and depth are converted to each other with the TEOS-10 (`gsw`)
 routines when only one is present, and the `*_conv` columns flag which values
 were derived rather than measured.
@@ -66,6 +93,12 @@ Details of the default `concat convert`:
   `filename` still tells them apart. On files marked by `markpres`, whether a
   row belongs to an upcast `markpres` separated is part of the key too: the
   upcast is a profile of its own, numbered right after its downcast.
+- From 0.43, `markpres` keeps records of one file that share all four but
+  overlap in pressure apart (the same cast stored again), with `src_part`. A
+  record with `src_part` above 0 is a profile of its own, numbered after all of
+  its platform's other profiles, so the numbers of the other profiles do not
+  change. [`markdup`](./commands/markdup.md) marks such profiles as
+  duplicates (`record`).
 - All other columns move with their row; nothing is interpolated or averaged.
 
 The pipeline scripts and the regional workflows merge with the default, so
@@ -81,8 +114,8 @@ not increasing in pressure, run [`markpres`](./commands/markpres.md) with
 
 ### The upcast mark columns
 
-Between `markpres` and `markpass`, every row carries six more columns.
-`markpass` removes four of them and keeps `src_profile_no` and
+Between `markpres` and `markpass`, every row carries seven more columns.
+`markpass` removes five of them and keeps `src_profile_no` and
 `src_observation_no` (from 0.42), so the cleaned and de-duplicated files have
 the schema above, with `cast_pass`, `mixed_by` and the two source columns. With
 them, the stored order of any record can be rebuilt (sort by `filename`,
@@ -97,6 +130,7 @@ downcast and an upcast keeps its own numbers in both profiles.
 | `src_pass` | `String` | the pass the row belongs to, from the stored order: `down`, `up` (an upcast `markpres` separated: the merge keeps these rows apart), `mixed` (the record holds two or more passes) or `whole` (a full cast kept whole) |
 | `upcast_outcome` | `String` | the record's outcome: `trimmed`, `dropped`, `kept_down`, `kept_up_only`, `kept_whole`, `mark_up`, `mark_down` or `sorted` |
 | `is_upcast` | `bool` | `true` for a level of a separated upcast, which `markpass --upcast drop` drops |
+| `src_part` | `u32` | from 0.43: `0`, or which copy of a record group the record is when its records overlap in pressure (see [Row order and numbering](#row-order-and-numbering)) |
 
 ## Direction
 
@@ -225,3 +259,24 @@ Keep in mind when using these columns:
 - CORA's `DATA_MODE` comes from the original observation. CORA re-processes
   the QC of every profile, so `R` there does not mean the flags are real-time
   ones.
+
+## File metadata
+
+From 0.43, every Parquet file a ctddump step writes carries these keys in its
+key-value metadata:
+
+| Key | Value |
+|-----|-------|
+| `ctddump_version` | the ctddump version that wrote the file |
+| `ctddump_step` | the step: `convert`, `markpres`, `concat`, `filter`, `dropqc`, `markpass`, `droppres`, `dropna`, `markdup` or `dedup` |
+| `ctddump_settings` | the step's settings, as JSON |
+| `ctddump_history` | the earlier steps, oldest first, as a JSON list of `{step, version, settings, files}` (`files`: how many files that step wrote on the way to this one) |
+
+Keys written by other tools are kept when all inputs agree on them. Files
+written before 0.43 carry no such keys; one used as an input shows in the
+history as an entry whose step, version and settings are null. To read them:
+
+```python
+import polars as pl
+pl.read_parquet_metadata("file.parquet")["ctddump_version"]
+```

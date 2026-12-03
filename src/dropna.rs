@@ -64,6 +64,7 @@ pub fn run(src: &Path, dest: &Path) -> Result<(), Box<dyn Error>> {
         writer.write_batch(&empty)?;
     }
     writer.finish()?;
+    crate::meta::stamp(dest, &crate::meta::Step::new("dropna"), &[src])?;
 
     Ok(())
 }

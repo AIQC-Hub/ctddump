@@ -288,7 +288,7 @@ pub fn is_multi_pass(passes: &[Dir]) -> bool {
 }
 
 /// Settings of test 2.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct RepeatConfig {
     /// Smallest share of the levels (with a finite temperature) that repeat.
     pub min_share: f64,
@@ -328,7 +328,7 @@ pub fn repeat_marked(n_repeat: usize, n: usize, cfg: &RepeatConfig) -> bool {
 }
 
 /// Settings of test 3.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct ZigzagConfig {
     /// Smallest offset of a zig (`a`), in the variable's unit.
     pub min_offset: f64,
@@ -455,7 +455,7 @@ pub fn zigzag(x: &[f64], p: &[f64], res: f64, cfg: &ZigzagConfig) -> Zigzag {
 }
 
 /// Settings of test 4.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct BranchConfig {
     /// Levels in the running window that splits the branches.
     pub trend_levels: usize,
@@ -469,6 +469,12 @@ pub struct BranchConfig {
     /// Smallest separation of the branches, in the variable's unit; at least
     /// twice the data's resolution.
     pub min_sep: f64,
+    /// Branches closer than this many steps of the data's resolution are
+    /// "close": noise on a coarse grid can look like them.
+    pub close_steps: f64,
+    /// Close branches mark a profile only when its pressure steps are at least
+    /// this irregular ([`gap_irregularity`]), as merged passes step.
+    pub close_irregularity: f64,
     /// Largest roughness of the branches, as a share of their separation.
     pub max_ratio: f64,
     /// Smallest share of level-to-level steps that change branch.
@@ -480,6 +486,8 @@ pub const DEFAULT_BRANCHES_WINDOW: usize = 40;
 pub const DEFAULT_BRANCHES_STEP: usize = 10;
 pub const DEFAULT_BRANCHES_MIN_LEVELS: usize = 15;
 pub const DEFAULT_BRANCHES_MIN_SEP: f64 = 0.02;
+pub const DEFAULT_BRANCHES_CLOSE_STEPS: f64 = 4.0;
+pub const DEFAULT_BRANCHES_CLOSE_IRREGULARITY: f64 = 0.4;
 pub const DEFAULT_BRANCHES_MAX_RATIO: f64 = 0.1;
 pub const DEFAULT_BRANCHES_MIN_SWITCH: f64 = 0.45;
 
@@ -491,6 +499,8 @@ impl Default for BranchConfig {
             step: DEFAULT_BRANCHES_STEP,
             min_levels: DEFAULT_BRANCHES_MIN_LEVELS,
             min_sep: DEFAULT_BRANCHES_MIN_SEP,
+            close_steps: DEFAULT_BRANCHES_CLOSE_STEPS,
+            close_irregularity: DEFAULT_BRANCHES_CLOSE_IRREGULARITY,
             max_ratio: DEFAULT_BRANCHES_MAX_RATIO,
             min_switch: DEFAULT_BRANCHES_MIN_SWITCH,
         }
@@ -539,7 +549,7 @@ impl Default for Branches {
 /// has rough branches (`ratio` near 0.3), and a smooth profile has few branch
 /// changes. The window reported is the qualifying one with the smallest
 /// `ratio`, else the one with the smallest `ratio`.
-pub fn branches(x: &[f64], p: &[f64], res: f64, cfg: &BranchConfig) -> Branches {
+pub fn branches(x: &[f64], p: &[f64], res: f64, irregularity: f64, cfg: &BranchConfig) -> Branches {
     let n = x.len().min(p.len());
     let (x, p) = (&x[..n], &p[..n]);
     let mut best = Branches::default();
@@ -585,6 +595,11 @@ pub fn branches(x: &[f64], p: &[f64], res: f64, cfg: &BranchConfig) -> Branches 
         starts.push(n - win);
     }
     let thr = cfg.min_sep.max(2.0 * res) - 1e-9;
+    // Close branches need irregular pressure steps (0.43: one or two counts
+    // of a 0.01 salinity flipping in a flat Baltic cast on a regular grid
+    // looked like two passes).
+    let close_ok = irregularity >= cfg.close_irregularity;
+    let close = cfg.close_steps * res - 1e-9;
     for s in starts {
         let end = (s + win).min(n);
         let (mut eu, mut el): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
@@ -601,7 +616,7 @@ pub fn branches(x: &[f64], p: &[f64], res: f64, cfg: &BranchConfig) -> Branches 
         }
         let ratio = median(&mut o) / sep;
         let switch = (s + 1..end).filter(|&i| up[i] != up[i - 1]).count() as f64 / (end - s - 1) as f64;
-        let qualifies = sep >= thr && ratio <= cfg.max_ratio && switch >= cfg.min_switch;
+        let qualifies = sep >= thr && ratio <= cfg.max_ratio && switch >= cfg.min_switch && (sep >= close || close_ok);
         let better = match (qualifies, best.marked) {
             (true, false) => true,
             (false, true) => false,
@@ -615,7 +630,7 @@ pub fn branches(x: &[f64], p: &[f64], res: f64, cfg: &BranchConfig) -> Branches 
 }
 
 /// Settings of test 5.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct DenseConfig {
     /// Smallest density (distinct pressures per dbar) as a multiple of the
     /// platform's median.
@@ -931,7 +946,7 @@ mod tests {
         for (k, d) in [(1, 0.04), (2, 0.04), (3, 0.04), (2, 0.07), (3, 0.07)] {
             let (x, p) = if k == 1 { merged(100, d) } else { uneven(120, k, d) };
             let x = stored(x);
-            let b = branches(&x, &p, resolution(&x), &c);
+            let b = branches(&x, &p, resolution(&x), 1.0, &c);
             assert!(b.marked, "1:{k} at {d}: {b:?}");
             assert!(b.sep > 0.5 * d && b.sep < 2.0 * d, "1:{k} at {d}: {b:?}");
         }
@@ -941,19 +956,41 @@ mod tests {
     fn branches_leave_smooth_and_noisy_profiles() {
         let c = BranchConfig::default();
         let (x, p) = smooth(200, 0.0, 0.0);
-        assert!(!branches(&x, &p, resolution(&x), &c).marked);
+        assert!(!branches(&x, &p, resolution(&x), 1.0, &c).marked);
         // White noise of ±0.05 has rough branches.
         let (x, p) = noisy(300, 0.1);
-        let b = branches(&x, &p, resolution(&x), &c);
+        let b = branches(&x, &p, resolution(&x), 1.0, &c);
         assert!(!b.marked && b.ratio > 0.1, "{b:?}");
         // Passes closer than the minimum separation.
         let (x, p) = merged(100, 0.01);
         let x = stored(x);
-        assert!(!branches(&x, &p, resolution(&x), &c).marked);
+        assert!(!branches(&x, &p, resolution(&x), 1.0, &c).marked);
         // Too few levels.
         let (x, p) = merged(5, 0.1);
-        let b = branches(&x, &p, resolution(&x), &c);
+        let b = branches(&x, &p, resolution(&x), 1.0, &c);
         assert!(!b.marked && b.sep.is_nan(), "{b:?}");
+    }
+
+    #[test]
+    fn close_branches_need_irregular_pressure_steps() {
+        // Two passes on a 0.01 grid, `k` steps apart, merged by pressure.
+        let grid = |k: f64| -> (Vec<f64>, Vec<f64>) {
+            let mut x = Vec::new();
+            let mut p = Vec::new();
+            for i in 0..100 {
+                p.extend([i as f64, i as f64 + 0.5]);
+                x.extend([15.0 - 0.01 * i as f64, 15.0 - 0.01 * i as f64 + 0.01 * k]);
+            }
+            (x, p)
+        };
+        let c = BranchConfig::default();
+        let (x, p) = grid(3.0);
+        let b = branches(&x, &p, resolution(&x), 0.6, &c);
+        assert!(b.marked, "{b:?}");
+        assert!(!branches(&x, &p, resolution(&x), 0.1, &c).marked);
+        // Far apart, they need no irregularity.
+        let (x, p) = grid(7.0);
+        assert!(branches(&x, &p, resolution(&x), 0.1, &c).marked);
     }
 
     #[test]
@@ -964,7 +1001,7 @@ mod tests {
         x.extend(x2);
         p.extend(p2);
         let x = stored(x);
-        assert!(branches(&x, &p, resolution(&x), &BranchConfig::default()).marked);
+        assert!(branches(&x, &p, resolution(&x), 1.0, &BranchConfig::default()).marked);
     }
 
     #[test]

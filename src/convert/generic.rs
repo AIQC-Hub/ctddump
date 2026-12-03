@@ -255,7 +255,9 @@ pub fn convert_file(src: &str, dest: &str, config: &GenericConfig) -> Result<(),
         // of them still gets both columns (missing DEPH reads as all-NaN).
         Layout::ProfileLevel => cora::write_parquet(&file, &basename, dest, true, &spec),
     }
-    .map_err(|e| format!("{src}: {e}").into())
+    .map_err(|e| format!("{src}: {e}"))?;
+    let step = crate::meta::Step::new("convert").with("format", "generic").with("config", config);
+    crate::meta::stamp(std::path::Path::new(dest), &step, &[] as &[&std::path::Path])
 }
 
 pub fn run(src: &str, dest: &str, config: &GenericConfig) -> Result<Config, Box<dyn Error>> {

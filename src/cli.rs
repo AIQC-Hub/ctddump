@@ -54,7 +54,8 @@ pub enum Commands {
         /// Full down-and-up casts: `drop` finds them and marks their upcasts, which
         /// `concat` keeps as profiles of their own and `markpass --upcast drop`
         /// drops; `keep` finds none (both passes are joined and sorted together,
-        /// as in ctddump 0.37.2 and earlier, and only marked)
+        /// as in ctddump 0.37.2 and earlier, and only marked; records that
+        /// overlap in pressure are still kept apart unless --no-split-records)
         #[arg(long, value_enum, value_name = "MODE", default_value_t = crate::upcast::UpcastMode::Drop)]
         upcast: crate::upcast::UpcastMode,
         /// Fewest levels a pass needs to count as a downcast or an upcast
@@ -71,6 +72,12 @@ pub enum Commands {
         /// upcast) where the pressures do not split it
         #[arg(long)]
         no_direction_split: bool,
+        /// Join every record of a file with the same platform, time and position,
+        /// as ctddump 0.42 and earlier did. By default, records whose pressure
+        /// ranges overlap (the same cast stored again) are kept apart, and
+        /// `concat` makes each a profile of its own
+        #[arg(long)]
+        no_split_records: bool,
         /// Write the pressure-order report to <PREFIX>.profiles.tsv, .platforms.tsv
         /// and .summary.tsv
         #[arg(long, value_name = "PREFIX")]
@@ -78,7 +85,8 @@ pub enum Commands {
         /// Write the casts found and the records looked at to <PREFIX>.summary.tsv,
         /// .profiles.tsv, .platforms.tsv and .measures.tsv, every record by
         /// direction mark, stored order and class to .direction.tsv, and the
-        /// records with two or more passes in their stored order to .passes.tsv
+        /// records with two or more passes in their stored order to .passes.tsv,
+        /// and the records kept apart because they overlap to .records.tsv
         #[arg(long, value_name = "PREFIX")]
         upcast_report: Option<PathBuf>,
         /// Source: a directory of Parquet files (as for `concat convert`) or one file
@@ -201,7 +209,7 @@ pub enum Commands {
         /// Output Parquet file
         dest: PathBuf,
     },
-    /// Mark duplicate profiles (by timestamp/longitude/latitude) with an is_dup column
+    /// Mark duplicate profiles (the same record stored again, the same date and position, the same values) with is_dup, dup_group, dup_reason and dup_keep
     #[command(name = "markdup")]
     Markdup {
         /// strftime format applied to profile_timestamp for the key (default: date only)
@@ -213,14 +221,22 @@ pub enum Commands {
         /// How coordinates are rounded for the key
         #[arg(long, value_enum, default_value_t = RoundMode::Round)]
         round_mode: RoundMode,
+        #[command(flatten)]
+        values: ValuesArgs,
+        /// Also write the compared pairs (the same cast stored again, the same
+        /// data under another key) with how their QC flags differ to this TSV
+        #[arg(long, value_name = "TSV")]
+        pairs: Option<PathBuf>,
         /// Source Parquet file
         src: PathBuf,
-        /// Output Parquet file (adds the is_dup column)
+        /// Output Parquet file (adds is_dup, dup_group, dup_reason and dup_keep)
         dest: PathBuf,
         /// Output TSV listing the duplicated profiles
         dups: PathBuf,
     },
-    /// Remove duplicate profiles, keeping the one with the most observations
+    /// Remove duplicate profiles, keeping one per group: markdup's choice
+    /// (dup_keep) when the file has it, else the most levels, then the fewest
+    /// bad flags, then the first
     #[command(name = "dedup")]
     Dedup {
         /// strftime format applied to profile_timestamp for the key (default: date only)
@@ -232,6 +248,8 @@ pub enum Commands {
         /// How coordinates are rounded for the key
         #[arg(long, value_enum, default_value_t = RoundMode::Round)]
         round_mode: RoundMode,
+        #[command(flatten)]
+        values: ValuesArgs,
         /// Source Parquet file
         src: PathBuf,
         /// Output Parquet file
@@ -1006,6 +1024,14 @@ pub struct MarkpassTests {
     /// data's resolution), for temperature and salinity alike
     #[arg(long, value_name = "VALUE", default_value_t = crate::passes::DEFAULT_BRANCHES_MIN_SEP)]
     pub branches_min_sep: f64,
+    /// Two branches: branches closer than this many steps of the data's
+    /// resolution are close, and need irregular pressure steps
+    #[arg(long, value_name = "N", default_value_t = crate::passes::DEFAULT_BRANCHES_CLOSE_STEPS)]
+    pub branches_close_steps: f64,
+    /// Two branches: smallest irregularity of the pressure steps for close
+    /// branches (as --dense-min-irregularity)
+    #[arg(long, value_name = "CV", default_value_t = crate::passes::DEFAULT_BRANCHES_CLOSE_IRREGULARITY)]
+    pub branches_close_irregularity: f64,
     /// Two branches: largest roughness of the branches over their separation
     #[arg(long, value_name = "RATIO", default_value_t = crate::passes::DEFAULT_BRANCHES_MAX_RATIO)]
     pub branches_max_ratio: f64,
@@ -1027,6 +1053,10 @@ pub struct MarkpassTests {
     /// (the test is skipped on platforms with fewer)
     #[arg(long, value_name = "N", default_value_t = crate::passes::DEFAULT_DENSE_MIN_PROFILES)]
     pub dense_min_profiles: usize,
+    /// Dense passes: platform codes to skip, comma separated (catch-all codes
+    /// whose profiles come from many platforms; '' skips none)
+    #[arg(long, value_name = "CODES", value_delimiter = ',', default_value = "SHIP")]
+    pub dense_skip: Vec<String>,
 }
 
 impl MarkpassTests {
@@ -1046,6 +1076,8 @@ impl MarkpassTests {
             step: self.branches_step,
             min_levels: self.branches_min_levels,
             min_sep: self.branches_min_sep,
+            close_steps: self.branches_close_steps,
+            close_irregularity: self.branches_close_irregularity,
             max_ratio: self.branches_max_ratio,
             min_switch: self.branches_min_switch,
         }
@@ -1065,6 +1097,49 @@ impl MarkpassTests {
             min_offset: self.zigzag_min_offset,
             min_run: self.zigzag_min_run,
             max_smoothness: self.zigzag_max_smoothness,
+        }
+    }
+}
+
+/// How `markdup` and `dedup` find the same data under keys of their own.
+#[derive(clap::Args, Debug, Clone)]
+pub struct ValuesArgs {
+    /// Do not look for the same data under another key (another platform code,
+    /// a position or time just apart)
+    #[arg(long)]
+    pub no_values: bool,
+    /// Same data: largest time difference, in hours
+    #[arg(long, value_name = "HOURS", default_value_t = 24.0)]
+    pub values_max_hours: f64,
+    /// Same data: largest difference in longitude and in latitude, in degrees
+    #[arg(long, value_name = "DEG", default_value_t = 0.1)]
+    pub values_max_deg: f64,
+    /// Same data: fewest levels a profile needs
+    #[arg(long, value_name = "N", default_value_t = 5)]
+    pub values_min_levels: usize,
+    /// Same data: largest difference in temperature and in salinity at any level
+    #[arg(long, value_name = "VALUE", default_value_t = 0.005)]
+    pub values_tolerance: f64,
+    /// Same data: largest pressure difference at any level, in dbar, on top of
+    /// --values-pres-share of the pressure
+    #[arg(long, value_name = "DBAR", default_value_t = 0.1)]
+    pub values_pres_tolerance: f64,
+    /// Same data: share of the pressure allowed on top of
+    /// --values-pres-tolerance (pressures converted from depth)
+    #[arg(long, value_name = "FRACTION", default_value_t = 0.01)]
+    pub values_pres_share: f64,
+}
+
+impl ValuesArgs {
+    pub fn opts(&self) -> crate::dupgroups::ValuesOpts {
+        crate::dupgroups::ValuesOpts {
+            enabled: !self.no_values,
+            max_hours: self.values_max_hours,
+            max_deg: self.values_max_deg,
+            min_levels: self.values_min_levels,
+            tolerance: self.values_tolerance,
+            pres_tolerance: self.values_pres_tolerance,
+            pres_share: self.values_pres_share,
         }
     }
 }

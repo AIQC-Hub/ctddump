@@ -11,12 +11,14 @@ pub mod convert;
 pub mod dedup;
 pub mod dropna;
 pub mod dropqc;
+pub mod dupgroups;
 pub mod dupkey;
 pub mod filter;
 pub mod header;
 pub mod markdup;
 pub mod markpass;
 pub mod markpres;
+pub mod meta;
 pub mod passes;
 pub mod report;
 pub mod sqlite;
@@ -45,7 +47,7 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
         Commands::Header { format } => dispatch_header(format),
         Commands::Markpres {
             pattern, min_drop, pres_qc, threads, upcast, min_upcast_levels, min_upcast_rise, min_upcast_dbar,
-            no_direction_split, order_report, upcast_report, src, dest,
+            no_direction_split, no_split_records, order_report, upcast_report, src, dest,
         } => {
             check_upcast_settings(min_upcast_rise, min_upcast_dbar)?;
             let opts = markpres::Opts {
@@ -59,6 +61,7 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
                     min_rise: min_upcast_rise,
                     min_dbar: min_upcast_dbar,
                     direction_split: !no_direction_split,
+                    split_records: !no_split_records,
                 },
                 order_report,
                 upcast_report,
@@ -73,6 +76,7 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
                 zigzag: tests.zigzag(),
                 branches: tests.branches(),
                 dense: tests.dense(),
+                dense_skip: tests.dense_skip.clone(),
                 report,
                 pass_report,
             };
@@ -86,6 +90,7 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
                 zigzag: tests.zigzag(),
                 branches: tests.branches(),
                 dense: tests.dense(),
+                dense_skip: tests.dense_skip.clone(),
                 report,
                 pass_report,
             };
@@ -102,6 +107,7 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
                 // The measures TSV holds only the groups with levels after a
                 // record's deepest, so the split by marks cannot be redone.
                 direction_split: false,
+                split_records: false,
             };
             let mut found = upcast::recount(&measures, &cfg)?;
             let dropped: u64 = found.casts.iter().map(|c| c.n_dropped).sum();
@@ -122,14 +128,27 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
             dropqc::run(&src, &dest)?;
             Ok(Config { module: "dropqc".to_string(), target: "parquet".to_string(), args: vec![] })
         }
-        Commands::Markdup { time_format, decimals, round_mode, src, dest, dups } => {
+        Commands::Markdup { time_format, decimals, round_mode, values, pairs, src, dest, dups } => {
             let opts = dupkey::KeyOpts { time_format, decimals, round_mode };
-            markdup::run(&opts, &src, &dest, &dups)?;
+            let a = markdup::run(&opts, &values.opts(), &src, &dest, &dups, pairs.as_deref())?;
+            let n_dup = a.profs.iter().filter(|p| p.group.is_some()).count();
+            let n_drop = a.profs.iter().filter(|p| !p.keep).count();
+            let by = |r: u8| a.profs.iter().filter(|p| p.reasons & r != 0).count();
+            eprintln!(
+                "{} of {} profiles in {} duplicate groups ({} by record, {} by key, {} by values); dedup drops {}.",
+                n_dup,
+                a.profs.len(),
+                a.n_groups,
+                by(dupgroups::R_RECORD),
+                by(dupgroups::R_KEY),
+                by(dupgroups::R_VALUES),
+                n_drop
+            );
             Ok(Config { module: "markdup".to_string(), target: "parquet".to_string(), args: vec![] })
         }
-        Commands::Dedup { time_format, decimals, round_mode, src, dest } => {
+        Commands::Dedup { time_format, decimals, round_mode, values, src, dest } => {
             let opts = dupkey::KeyOpts { time_format, decimals, round_mode };
-            dedup::run(&opts, &src, &dest)?;
+            dedup::run(&opts, &values.opts(), &src, &dest)?;
             Ok(Config { module: "dedup".to_string(), target: "parquet".to_string(), args: vec![] })
         }
         Commands::Compare {

@@ -56,6 +56,14 @@ impl Default for KeyOpts {
 pub type DupKey = (String, i64, i64);
 
 impl KeyOpts {
+    /// The key settings, for the metadata ([`crate::meta`]).
+    pub fn step(&self, name: &str) -> crate::meta::Step {
+        crate::meta::Step::new(name)
+            .with("time_format", &self.time_format)
+            .with("decimals", self.decimals)
+            .with("round_mode", format!("{:?}", self.round_mode).to_lowercase())
+    }
+
     /// Validate the strftime format string once, up front, so a bad format is a
     /// clean error rather than a panic when the first timestamp is formatted.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {

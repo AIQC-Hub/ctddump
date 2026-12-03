@@ -203,12 +203,14 @@ fn test_upcast_keep_marks_nothing() {
     let (dir, src) = fixtures();
     let out = dir.path().join("out.parquet");
     let plain = dir.path().join("plain.parquet");
-    run_pipeline(&src, &out, &["--upcast", "keep"], &["--threads", "1"], None);
+    run_pipeline(&src, &out, &["--upcast", "keep", "--no-split-records"], &["--threads", "1"], None);
     run_concat(&src, &plain, &["--threads", "1"]);
-    // The data of 0.37.2, with the profile marks and the source numbers beside it.
+    // The data of 0.37.2, with the profile marks and the source numbers beside it
+    // (and without the split of overlapping records, 0.43).
     let df = read(&out);
     assert!(df.column("cast_pass").is_ok() && df.column("mixed_by").is_ok());
-    let extra = ["cast_pass", "mixed_by", "pass_severity", "pass_reason", "src_profile_no", "src_observation_no"];
+    let mut extra = vec!["cast_pass", "mixed_by", "pass_severity", "pass_reason", "src_profile_no", "src_observation_no"];
+    extra.extend(ctddump::markpass::FACT_COLUMNS);
     assert!(df.drop_many(extra).equals_missing(&read(&plain)));
 }
 

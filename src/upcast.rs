@@ -93,6 +93,10 @@ pub struct UpcastConfig {
     /// Split a group by the records' direction marks when the pressures do not:
     /// its `A` records become the upcast, its `D` records the downcast.
     pub direction_split: bool,
+    /// Keep the records of a group apart when their pressure ranges overlap
+    /// (see [`assign_parts`]): `concat` then makes each part a profile of its
+    /// own. Off, every record of a group is joined (ctddump <= 0.42).
+    pub split_records: bool,
 }
 
 impl Default for UpcastConfig {
@@ -103,6 +107,7 @@ impl Default for UpcastConfig {
             min_rise: DEFAULT_MIN_RISE,
             min_dbar: DEFAULT_MIN_DBAR,
             direction_split: true,
+            split_records: true,
         }
     }
 }
@@ -402,6 +407,9 @@ pub struct Found {
     pub direction_files: DirectionFiles,
     /// The records whose stored order holds two or more passes (`markpres` only).
     pub passes: Vec<PassRow>,
+    /// The records of every group whose records overlap in pressure (`markpres`
+    /// only), with the part each one went to.
+    pub splits: Vec<SplitRow>,
 }
 
 impl Found {
@@ -418,6 +426,7 @@ impl Found {
             }
         }
         self.passes.extend(o.passes);
+        self.splits.extend(o.splits);
     }
 }
 
@@ -733,6 +742,13 @@ pub fn mark_label(v: Option<&str>) -> String {
 /// other `up` rows), and removed by `markpass`.
 pub const COL_SRC_PASS: &str = "src_pass";
 
+/// The part of its group a row's record went to (0.43 on): 0 for the records
+/// joined with the group's first record, 1, 2, ... for records that overlap
+/// them in pressure ([`assign_parts`]). Written by `markpres`, keyed on by
+/// `concat convert` (each part is a profile of its own, numbered after the
+/// platform's other profiles), and removed by `markpass`.
+pub const COL_SRC_PART: &str = "src_part";
+
 /// The value of [`COL_SRC_PASS`] for one row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pass {
@@ -793,6 +809,8 @@ pub struct Marks {
     pub outcome: Vec<Outcome>,
     /// The pass the row belongs to.
     pub pass: Vec<Pass>,
+    /// The part of its group the row's record went to ([`COL_SRC_PART`]).
+    pub part: Vec<u32>,
 }
 
 /// Detect full casts in `df` (rows in stored order; whole files, so every record
@@ -804,7 +822,12 @@ pub struct Marks {
 /// more passes are still marked [`Pass::Mixed`].
 pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dyn Error>> {
     let h = df.height();
-    let mut marks = Marks { is_upcast: vec![false; h], outcome: vec![Outcome::Sorted; h], pass: vec![Pass::Down; h] };
+    let mut marks = Marks {
+        is_upcast: vec![false; h],
+        outcome: vec![Outcome::Sorted; h],
+        pass: vec![Pass::Down; h],
+        part: vec![0; h],
+    };
     if h == 0 {
         return Ok((marks, Found::default()));
     }
@@ -980,11 +1003,215 @@ pub fn mark(df: &DataFrame, cfg: &UpcastConfig) -> Result<(Marks, Found), Box<dy
                 });
             }
         }
+        if cfg.split_records && records.len() > 1 {
+            split_group(&meta, records, &mut marks, pres, temp, psal, &mut found);
+        }
         if find_casts {
             report_group(&meta, &recs, &outcomes, case, &mut found);
         }
     }
     Ok((marks, found))
+}
+
+/// Whether two records' levels overlap in pressure: a level of one lies strictly
+/// between the shallowest and deepest level of the other, or both span the same
+/// range. Ranges that only touch (a top and a bottom record sharing the boundary
+/// level) do not overlap.
+pub fn overlaps(a: &[f32], b: &[f32]) -> bool {
+    let range = |v: &[f32]| v.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+    let ((alo, ahi), (blo, bhi)) = (range(a), range(b));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    (alo == blo && ahi == bhi)
+        || a.iter().any(|&p| p > blo && p < bhi)
+        || b.iter().any(|&p| p > alo && p < ahi)
+}
+
+/// Split the records of one pass of a group into parts that are pieces of one
+/// cast. Records are taken in stored order; each joins the first part none of
+/// whose records it [`overlaps`], or starts a new part. Returns each record's
+/// part (0 for the part of the first record). Records without a finite
+/// pressure (empty slices) join part 0.
+pub fn assign_parts(levels: &[Vec<f32>]) -> Vec<u32> {
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    let mut out = vec![0u32; levels.len()];
+    for (j, l) in levels.iter().enumerate() {
+        if l.is_empty() {
+            continue;
+        }
+        match parts.iter().position(|p| p.iter().all(|&k| !overlaps(l, &levels[k]))) {
+            Some(i) => {
+                parts[i].push(j);
+                out[j] = i as u32;
+            }
+            None => {
+                parts.push(vec![j]);
+                out[j] = (parts.len() - 1) as u32;
+            }
+        }
+    }
+    out
+}
+
+/// What happened to a group whose records overlap in pressure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitCase {
+    /// The parts become profiles of their own.
+    Split,
+    /// Kept as one profile: a part would have no valid temperature, or no valid
+    /// salinity, that the others have, so `dropna` would drop it.
+    KeptJoined,
+}
+
+impl SplitCase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SplitCase::Split => "split",
+            SplitCase::KeptJoined => "kept_joined",
+        }
+    }
+}
+
+/// One record of a group whose records overlap in pressure, for
+/// `<prefix>.records.tsv`.
+#[derive(Debug, Clone)]
+pub struct SplitRow {
+    pub filename: String,
+    pub platform_code: String,
+    pub ts_ms: Option<i64>,
+    pub lon: f64,
+    pub lat: f64,
+    /// `down` or `up`: which pass of the group (the upcast `markpres` separates
+    /// is split apart from the rest).
+    pub side: &'static str,
+    pub profile_no: u32,
+    pub part: u32,
+    pub n_pres: usize,
+    pub pres_min: f32,
+    pub pres_max: f32,
+    pub case: SplitCase,
+}
+
+/// Assign the parts of one group (see [`assign_parts`]), per pass: the rows
+/// marked `up` and the others are split separately, as `concat` keeps them
+/// apart anyway.
+fn split_group(
+    meta: &GroupMeta,
+    records: &[Record],
+    marks: &mut Marks,
+    pres: &Float32Chunked,
+    temp: &Float64Chunked,
+    psal: &Float64Chunked,
+    found: &mut Found,
+) {
+    let ok = |c: &Float64Chunked, r: usize| c.get(r).is_some_and(|v| !v.is_nan());
+    for (side, up) in [("down", false), ("up", true)] {
+        let rows: Vec<Vec<usize>> = records
+            .iter()
+            .map(|rec| rec.rows.iter().copied().filter(|&r| (marks.pass[r] == Pass::Up) == up).collect())
+            .collect();
+        let levels: Vec<Vec<f32>> = rows
+            .iter()
+            .map(|rs| rs.iter().filter_map(|&r| pres.get(r).filter(|v| v.is_finite())).collect())
+            .collect();
+        if levels.iter().filter(|l| !l.is_empty()).count() < 2 {
+            continue;
+        }
+        // Which of temperature and salinity each record holds (at a level with
+        // a pressure).
+        let vars: Vec<[bool; 2]> = rows
+            .iter()
+            .map(|rs| {
+                let at = |c: &Float64Chunked| rs.iter().any(|&r| pres.get(r).is_some_and(|v| v.is_finite()) && ok(c, r));
+                [at(temp), at(psal)]
+            })
+            .collect();
+        // The records with the most variables take the parts first, so the
+        // group's number (part 0) stays with a complete record, never with a
+        // copy that `dropna` drops (one holding only another's pressures, or
+        // only its temperature).
+        let rank = |j: usize| vars[j].iter().filter(|&&v| v).count();
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by_key(|&j| std::cmp::Reverse(rank(j)));
+        let ordered: Vec<Vec<f32>> = order.iter().map(|&j| levels[j].clone()).collect();
+        let mut parts = vec![0u32; rows.len()];
+        for (k, p) in assign_parts(&ordered).into_iter().enumerate() {
+            parts[order[k]] = p;
+        }
+        let n_parts = parts.iter().max().map_or(0, |m| m + 1) as usize;
+        if n_parts < 2 {
+            continue;
+        }
+        // `dropna` drops a part that lacks temperature or salinity. When no part
+        // holds every variable the group has (a temperature record and a
+        // salinity record of one cast), splitting would lose the cast: keep the
+        // group joined. Otherwise the complete part keeps the data, and the
+        // incomplete ones are copies `dropna` may drop.
+        let mut has = vec![[false; 2]; n_parts];
+        for (j, &p) in parts.iter().enumerate() {
+            has[p as usize][0] |= vars[j][0];
+            has[p as usize][1] |= vars[j][1];
+        }
+        let group = [has.iter().any(|h| h[0]), has.iter().any(|h| h[1])];
+        let loses = !has.iter().any(|h| (0..2).all(|v| h[v] || !group[v]));
+        let case = if loses { SplitCase::KeptJoined } else { SplitCase::Split };
+        for (j, (rs, l)) in rows.iter().zip(&levels).enumerate() {
+            if case == SplitCase::Split {
+                rs.iter().for_each(|&r| marks.part[r] = parts[j]);
+            }
+            if l.is_empty() {
+                continue;
+            }
+            found.splits.push(SplitRow {
+                filename: meta.filename.clone(),
+                platform_code: meta.platform_code.clone(),
+                ts_ms: meta.ts_ms,
+                lon: meta.lon,
+                lat: meta.lat,
+                side,
+                profile_no: records[j].profile_no,
+                part: parts[j],
+                n_pres: l.len(),
+                pres_min: l.iter().copied().fold(f32::INFINITY, f32::min),
+                pres_max: l.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                case,
+            });
+        }
+    }
+}
+
+/// Write `<prefix>.records.tsv`: one row per record of every group whose
+/// records overlap in pressure, with the part it went to.
+pub fn write_splits(prefix: &Path, rows: &mut [SplitRow]) -> Result<(), Box<dyn Error>> {
+    rows.sort_by(|a, b| {
+        (&a.platform_code, &a.filename, a.ts_ms, a.side, a.profile_no).cmp(&(&b.platform_code, &b.filename, b.ts_ms, b.side, b.profile_no))
+    });
+    let mut f = create(&with_suffix(prefix, ".records.tsv"))?;
+    writeln!(
+        f,
+        "filename\tplatform_code\tprofile_timestamp\tlongitude\tlatitude\tpass\tprofile_no\tpart\tn_pres\tpres_min\tpres_max\tcase"
+    )?;
+    for r in rows.iter() {
+        writeln!(
+            f,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.filename,
+            r.platform_code,
+            fmt_ts(r.ts_ms),
+            r.lon,
+            r.lat,
+            r.side,
+            r.profile_no,
+            r.part,
+            r.n_pres,
+            r.pres_min,
+            r.pres_max,
+            r.case.as_str(),
+        )?;
+    }
+    f.flush()?;
+    Ok(())
 }
 
 /// The columns [`recount`] needs from a measures TSV.

@@ -17,7 +17,9 @@ fn netcdf_to_parquet(
     let file = netcdf::open(&convert_config.src_file)?;
     let basename = common::get_base_file_name(&convert_config.src_file)?;
     let spec = SourceSpec::cora(cora_config);
-    write_parquet(&file, &basename, &convert_config.target_file, cora_config.has_deph_source, &spec)
+    write_parquet(&file, &basename, &convert_config.target_file, cora_config.has_deph_source, &spec)?;
+    let step = crate::meta::Step::new("convert").with("format", "cora").with("config", cora_config);
+    crate::meta::stamp(std::path::Path::new(&convert_config.target_file), &step, &[] as &[&std::path::Path])
 }
 
 /// Convert an open profile-level (`[profile, level]`, one platform per profile)

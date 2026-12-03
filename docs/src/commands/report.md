@@ -176,12 +176,14 @@ would remove, split into:
 - **within a platform**: a `dup_group` confined to a single `platform_code`;
 - **across platforms**: a group spanning two or more.
 
-(A `dup_group` is a set of profiles sharing the duplicate key, date + rounded
-position, so an across-platform group is the same cast reported by more than one
-platform.)
+(A `dup_group` is a set of profiles that are the same cast, so an
+across-platform group is the same cast reported under more than one platform
+code.)
 
 A third table, **Duplicate group sizes**, shows how many profiles the groups hold:
-one row per distinct size up to 10, then a single `11+` row for the tail.
+one row per distinct size up to 10, then a single `11+` row for the tail. A fourth,
+**Duplicates by reason**, counts groups and profiles by `dup_reason` (0.43 and
+later).
 
 The **Comparison** section appears when `report/compare/` holds any
 [`compare`](./compare.md) TSV whose `reference` column names this stem, i.e. a

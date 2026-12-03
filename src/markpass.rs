@@ -56,6 +56,9 @@ impl UpcastAction {
     }
 }
 
+/// The platform codes test 5 skips by default.
+pub const DEFAULT_DENSE_SKIP: [&str; 1] = ["SHIP"];
+
 /// Options for [`run`].
 #[derive(Debug, Clone)]
 pub struct Opts {
@@ -64,6 +67,9 @@ pub struct Opts {
     pub zigzag: ZigzagConfig,
     pub branches: BranchConfig,
     pub dense: DenseConfig,
+    /// Platform codes test 5 skips: catch-all codes (`SHIP`) whose profiles
+    /// come from many platforms, so a median density means little.
+    pub dense_skip: Vec<String>,
     /// The casts counted in this file (as `droppres --report` in 0.38 to 0.40).
     pub report: Option<PathBuf>,
     /// The marks: `<prefix>.summary.tsv`, `.platforms.tsv`, `.profiles.tsv`.
@@ -78,6 +84,7 @@ impl Default for Opts {
             zigzag: ZigzagConfig::default(),
             branches: BranchConfig::default(),
             dense: DenseConfig::default(),
+            dense_skip: DEFAULT_DENSE_SKIP.iter().map(|s| s.to_string()).collect(),
             report: None,
             pass_report: None,
         }
@@ -172,7 +179,61 @@ struct ProfAcc {
     psal: (Vec<f64>, Vec<f64>),
     /// Every finite pressure, in row order (test 5).
     pres: Vec<f64>,
+    /// Where the finite pressures came from: [`SRC_PRES`] and [`SRC_DEPH`]
+    /// bits, from `pres_conv`.
+    pres_src: u8,
 }
+
+/// A level whose pressure was stored as `PRES` (`pres_conv` 0).
+const SRC_PRES: u8 = 1;
+/// A level whose pressure was converted from `DEPH` (`pres_conv` 1).
+const SRC_DEPH: u8 = 2;
+
+/// The per-profile facts `markpass` writes on every row (0.43 on), for
+/// nrtqc-diff's own marks. NaN is written as null.
+#[derive(Debug, Clone, Copy)]
+struct Facts {
+    temp_resolution: f32,
+    psal_resolution: f32,
+    n_pres: u32,
+    density: f32,
+    density_ratio: f32,
+    irregularity: f32,
+    pres_src: u8,
+    /// `branches` measures for temperature, then salinity: separation, ratio,
+    /// switch share.
+    branches: [f32; 6],
+}
+
+/// The fact columns, in the order they follow `pass_reason`.
+pub const FACT_COLUMNS: [&str; 13] = [
+    "temp_resolution",
+    "psal_resolution",
+    "n_pres",
+    "pres_density",
+    "pres_density_ratio",
+    "pres_irregularity",
+    "pres_source",
+    "branches_temp_sep",
+    "branches_temp_ratio",
+    "branches_temp_switch",
+    "branches_psal_sep",
+    "branches_psal_ratio",
+    "branches_psal_switch",
+];
+
+/// The `pres_source` text for [`SRC_PRES`]/[`SRC_DEPH`] bits.
+fn pres_source(bits: u8) -> &'static str {
+    match bits {
+        SRC_PRES => "PRES",
+        SRC_DEPH => "DEPH",
+        3 => "PRES+DEPH",
+        _ => "",
+    }
+}
+
+/// What pass 2 writes for one profile: the mark, the reasons, the facts.
+type Marked = (u8, u8, Facts);
 
 /// An `up` or `mixed` profile, for the profiles TSV.
 struct ProfRow {
@@ -214,6 +275,8 @@ struct Pending {
     /// Not up: test 5 runs on it.
     tested: bool,
     spacing: passes::Spacing,
+    /// The facts but the density ratio, which needs the platform's median.
+    facts: Facts,
     /// The report row, kept for profiles marked or candidates (with a pass
     /// report).
     row: Option<Box<ProfRow>>,
@@ -244,8 +307,13 @@ fn finish(a: ProfAcc, opts: &Opts, plat_ix: &mut HashMap<String, u32>, plat_name
     }
     // Tests 4 and 5 leave up profiles alone: one upcast is one stored pass
     // that test 1 has seen, and gliders sample their climbs densely.
+    let spacing = passes::spacing(&a.pres);
     let br = |(p, x): &(Vec<f64>, Vec<f64>)| {
-        if a.all_up { passes::Branches::default() } else { passes::branches(x, p, passes::resolution(x), &opts.branches) }
+        if a.all_up {
+            passes::Branches::default()
+        } else {
+            passes::branches(x, p, passes::resolution(x), spacing.irregularity, &opts.branches)
+        }
     };
     let (br_temp, br_psal) = (br(&a.temp), br(&a.psal));
     if br_temp.marked || br_psal.marked {
@@ -254,7 +322,6 @@ fn finish(a: ProfAcc, opts: &Opts, plat_ix: &mut HashMap<String, u32>, plat_name
     if a.all_up {
         m |= IS_UP;
     }
-    let spacing = passes::spacing(&a.pres);
     let base = m == 0 && passes::dense_base(&spacing);
     // Only these can be marked by test 5, so only they need a report row now.
     let candidate = !a.all_up
@@ -270,6 +337,24 @@ fn finish(a: ProfAcc, opts: &Opts, plat_ix: &mut HashMap<String, u32>, plat_name
     };
     // A down profile with a misleading mark is warned whatever test 5 says.
     let warned = passes::pass_issue(false, a.all_up, a.dirs) != 0;
+    let res = |x: &[f64]| if x.len() < 2 { f32::NAN } else { passes::resolution(x) as f32 };
+    let facts = Facts {
+        temp_resolution: res(&a.temp.1),
+        psal_resolution: res(&a.psal.1),
+        n_pres: spacing.n_distinct as u32,
+        density: spacing.density as f32,
+        density_ratio: f32::NAN,
+        irregularity: spacing.irregularity as f32,
+        pres_src: a.pres_src,
+        branches: [
+            br_temp.sep as f32,
+            br_temp.ratio as f32,
+            br_temp.switch as f32,
+            br_psal.sep as f32,
+            br_psal.ratio as f32,
+            br_psal.switch as f32,
+        ],
+    };
     let row = ((m & (ALL_TESTS | IS_UP)) != 0 || candidate || warned).then(|| {
         let join = |s: &BTreeSet<String>| s.iter().filter(|v| !v.is_empty()).cloned().collect::<Vec<_>>().join(",");
         Box::new(ProfRow {
@@ -309,6 +394,7 @@ fn finish(a: ProfAcc, opts: &Opts, plat_ix: &mut HashMap<String, u32>, plat_name
         base,
         tested: !a.all_up,
         spacing,
+        facts,
         row: if opts.pass_report.is_some() { row } else { None },
     });
 }
@@ -321,7 +407,7 @@ fn decide(
     pending: Vec<Pending>,
     plat_names: &[String],
     opts: &Opts,
-    marks: &mut HashMap<(String, u32), (u8, u8)>,
+    marks: &mut HashMap<(String, u32), Marked>,
     rows: &mut Vec<ProfRow>,
     plats: &mut BTreeMap<String, PlatCounts>,
 ) -> Vec<(f64, usize)> {
@@ -331,13 +417,14 @@ fn decide(
     }
     let medians: Vec<(f64, usize)> = base.into_iter().map(|v| (v.len(), passes::median_of(v))).map(|(n, m)| (m, n)).collect();
     for mut p in pending {
+        let name = &plat_names[p.plat as usize];
         let (med, n_base) = medians[p.plat as usize];
-        let platform_median = (n_base >= opts.dense.min_profiles.max(1)).then_some(med);
+        let skip = opts.dense_skip.iter().any(|c| c == name);
+        let platform_median = (!skip && n_base >= opts.dense.min_profiles.max(1)).then_some(med);
         let (ratio, dense) = passes::dense(&p.spacing, platform_median, &opts.dense);
         if p.tested && dense {
             p.mark |= BY_DENSE;
         }
-        let name = &plat_names[p.plat as usize];
         let c = plats.entry(name.clone()).or_default();
         c[0] += 1;
         if p.mark & ALL_TESTS != 0 {
@@ -365,7 +452,8 @@ fn decide(
                 rows.push(*r);
             }
         }
-        marks.insert((name.clone(), p.profile_no), (p.mark, reasons));
+        p.facts.density_ratio = ratio as f32;
+        marks.insert((name.clone(), p.profile_no), (p.mark, reasons, p.facts));
     }
     medians
 }
@@ -434,6 +522,7 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
                 opt(upcast::COL_OUTCOME, DataType::String),
                 opt(upcast::COL_IS_UPCAST, DataType::Boolean),
                 opt(upcast::COL_SRC_PASS, DataType::String),
+                opt("pres_conv", DataType::Int8),
             ])
             .collect()?)
     };
@@ -452,7 +541,7 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
     // handled casts (any record with an outcome other than `sorted`).
     let mut touched: HashSet<(String, u32)> = HashSet::new();
     let mut handled: HashSet<GroupKey> = HashSet::new();
-    let mut marks: HashMap<(String, u32), (u8, u8)> = HashMap::new();
+    let mut marks: HashMap<(String, u32), Marked> = HashMap::new();
     let mut prof_rows: Vec<ProfRow> = Vec::new();
     let mut plats: BTreeMap<String, PlatCounts> = BTreeMap::new();
     let mut plat_ix: HashMap<String, u32> = HashMap::new();
@@ -478,6 +567,7 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
         let oc = df.column(upcast::COL_OUTCOME)?.str()?;
         let up = df.column(upcast::COL_IS_UPCAST)?.bool()?;
         let sp = df.column(upcast::COL_SRC_PASS)?.str()?;
+        let conv = df.column("pres_conv")?.i8()?;
         for i in 0..df.height() {
             let (p, n) = (pc.get(i).unwrap_or(""), pn.get(i).unwrap_or(0));
             let o = oc.get(i).unwrap_or("");
@@ -528,6 +618,7 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
                     temp: (Vec::new(), Vec::new()),
                     psal: (Vec::new(), Vec::new()),
                     pres: Vec::new(),
+                    pres_src: 0,
                 });
             }
             let a = cur.as_mut().expect("a profile is open");
@@ -554,6 +645,11 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
                 a.pres_min = a.pres_min.min(pv);
                 a.pres_max = a.pres_max.max(pv);
                 a.pres.push(pv as f64);
+                a.pres_src |= match conv.get(i) {
+                    Some(1) => SRC_DEPH,
+                    Some(_) => SRC_PRES,
+                    None => 0,
+                };
                 if let Some(t) = temp.get(i).filter(|v| v.is_finite()) {
                     a.temp.0.push(pv as f64);
                     a.temp.1.push(t as f64);
@@ -627,28 +723,61 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
     // stored order of every record can be rebuilt from the cleaned data.
     let to_drop: Vec<&str> = upcast::MARK_COLUMNS
         .iter()
-        .chain(&[upcast::COL_SRC_DIRECTION, upcast::COL_SRC_PASS])
+        .chain(&[upcast::COL_SRC_DIRECTION, upcast::COL_SRC_PASS, upcast::COL_SRC_PART])
         .copied()
         .filter(|c| !KEPT_COLUMNS.contains(c) && schema.contains(c))
         .collect();
-    let with_marks =
-        |df: DataFrame, pass: Vec<&str>, by: Vec<&str>, sev: Vec<&str>, why: Vec<&str>| -> PolarsResult<DataFrame> {
-            let mut df = df.drop_many(to_drop.iter().copied());
-            let at = df.get_column_index(upcast::COL_DIRECTION).map_or(df.width(), |i| i + 1);
-            df.insert_column(at, Series::new(passes::COL_CAST_PASS.into(), pass))?;
-            df.insert_column(at + 1, Series::new(passes::COL_MIXED_BY.into(), by))?;
-            df.insert_column(at + 2, Series::new(passes::COL_PASS_SEVERITY.into(), sev))?;
-            df.insert_column(at + 3, Series::new(passes::COL_PASS_REASON.into(), why))?;
-            Ok(df)
+    for c in FACT_COLUMNS {
+        if schema.contains(c) {
+            return Err(format!("{} already has the `{}` column: it was marked before", src.display(), c).into());
+        }
+    }
+    let has_conv = schema.contains("pres_conv");
+    let with_marks = |df: DataFrame,
+                      pass: Vec<&str>,
+                      by: Vec<&str>,
+                      sev: Vec<&str>,
+                      why: Vec<&str>,
+                      facts: Vec<Facts>|
+     -> PolarsResult<DataFrame> {
+        let mut df = df.drop_many(to_drop.iter().copied());
+        let at = df.get_column_index(upcast::COL_DIRECTION).map_or(df.width(), |i| i + 1);
+        df.insert_column(at, Series::new(passes::COL_CAST_PASS.into(), pass))?;
+        df.insert_column(at + 1, Series::new(passes::COL_MIXED_BY.into(), by))?;
+        df.insert_column(at + 2, Series::new(passes::COL_PASS_SEVERITY.into(), sev))?;
+        df.insert_column(at + 3, Series::new(passes::COL_PASS_REASON.into(), why))?;
+        let f32s = |get: &dyn Fn(&Facts) -> f32| -> Vec<Option<f32>> {
+            facts.iter().map(|f| Some(get(f)).filter(|v| v.is_finite())).collect()
         };
-    let out_empty = with_marks(empty.clone(), Vec::new(), Vec::new(), Vec::new(), Vec::new())?;
+        let src: Vec<Option<&str>> = facts.iter().map(|f| has_conv.then(|| pres_source(f.pres_src))).collect();
+        let cols = [
+            Series::new(FACT_COLUMNS[0].into(), f32s(&|f| f.temp_resolution)),
+            Series::new(FACT_COLUMNS[1].into(), f32s(&|f| f.psal_resolution)),
+            Series::new(FACT_COLUMNS[2].into(), facts.iter().map(|f| f.n_pres).collect::<Vec<u32>>()),
+            Series::new(FACT_COLUMNS[3].into(), f32s(&|f| f.density)),
+            Series::new(FACT_COLUMNS[4].into(), f32s(&|f| f.density_ratio)),
+            Series::new(FACT_COLUMNS[5].into(), f32s(&|f| f.irregularity)),
+            Series::new(FACT_COLUMNS[6].into(), src),
+            Series::new(FACT_COLUMNS[7].into(), f32s(&|f| f.branches[0])),
+            Series::new(FACT_COLUMNS[8].into(), f32s(&|f| f.branches[1])),
+            Series::new(FACT_COLUMNS[9].into(), f32s(&|f| f.branches[2])),
+            Series::new(FACT_COLUMNS[10].into(), f32s(&|f| f.branches[3])),
+            Series::new(FACT_COLUMNS[11].into(), f32s(&|f| f.branches[4])),
+            Series::new(FACT_COLUMNS[12].into(), f32s(&|f| f.branches[5])),
+        ];
+        for (k, c) in cols.into_iter().enumerate() {
+            df.insert_column(at + 4 + k, c)?;
+        }
+        Ok(df)
+    };
+    let out_empty = with_marks(empty.clone(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())?;
     let out = std::fs::File::create(dest).map_err(|e| format!("Cannot create {}: {}", dest.display(), e))?;
     let mut writer = ParquetWriter::new(out).set_parallel(false).batched(&out_empty.schema())?;
     let renumber = schema.contains("observation_no") && !touched.is_empty();
     let mut next: HashMap<(String, u32), u32> = HashMap::new();
     let mut stats = Stats { n_rows: total as u64, ..Stats::default() };
     let mut wrote_any = false;
-    let mut last: Option<(String, u32, (u8, u8))> = None;
+    let mut last: Option<(String, u32, Marked)> = None;
     let table = mixed_by_table();
     let reason_table = passes::reason_table();
     let mut offset = 0usize;
@@ -674,6 +803,7 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
         let mut by = Vec::with_capacity(df.height());
         let mut sev = Vec::with_capacity(df.height());
         let mut why = Vec::with_capacity(df.height());
+        let mut facts = Vec::with_capacity(df.height());
         for i in 0..df.height() {
             let (p, n) = (pc.get(i).unwrap_or(""), pn.get(i).unwrap_or(0));
             let m = match &last {
@@ -691,6 +821,7 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
             by.push(b);
             sev.push(passes::severity(m.0 & ALL_TESTS != 0, m.1));
             why.push(reason_table[m.1 as usize].as_str());
+            facts.push(m.2);
         }
         if renumber {
             let old_s = df.column("observation_no")?.clone();
@@ -711,7 +842,7 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
             let new = new.into_series().with_name("observation_no".into()).cast(old_s.dtype())?;
             df.with_column(new)?;
         }
-        let mut df = with_marks(df, pass, by, sev, why)?;
+        let mut df = with_marks(df, pass, by, sev, why, facts)?;
         // A filtered or replaced column can be chunked unlike the others, which
         // the batched writer refuses.
         df.align_chunks();
@@ -723,6 +854,14 @@ pub fn run(src: &Path, dest: &Path, opts: &Opts) -> Result<Stats, Box<dyn Error>
         writer.write_batch(&out_empty)?;
     }
     writer.finish()?;
+    let step = crate::meta::Step::new(if drop { "droppres" } else { "markpass" })
+        .with("upcast", if drop { "drop" } else { "keep" })
+        .with("repeat", opts.repeat)
+        .with("zigzag", opts.zigzag)
+        .with("branches", opts.branches)
+        .with("dense", opts.dense)
+        .with("dense_skip", &opts.dense_skip);
+    crate::meta::stamp(dest, &step, &[src])?;
 
     for c in plats.values() {
         stats.n_profiles += c[0];
