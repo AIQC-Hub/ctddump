@@ -13,8 +13,10 @@
 # step: convert (from the NetCDF, or from the merge with -f merge), clean,
 # dedup, compare and summary (the summary pages read compare's reports).
 #
-#   bash server_check_0_43.sh [-s SCRIPTS] [-f FROM] [-r RECORDS] [-l LABELS] [-c CORA_BO] [--skip-run]  2>&1 | tee check_0_43.log
+#   bash server_check_0_43.sh [-t THREADS] [-s SCRIPTS] [-f FROM] [-r RECORDS] [-l LABELS] [-c CORA_BO] [--skip-run]  2>&1 | tee check_0_43.log
 #
+# -t THREADS   threads per ctddump call in convert (convert_data.sh -t;
+#              default: 8). The products run in parallel on top of this.
 # -s SCRIPTS   the 0.43.1 pipeline scripts
 #              (default: /localscratch/takaya/workspace/ctddump/scripts)
 # -f FROM      convert: from the NetCDF, `convert_data.sh all` (default)
@@ -36,10 +38,12 @@ SCRIPTS=/localscratch/takaya/workspace/ctddump/scripts
 RECORDS=""
 LABELS=""
 CORA_BO=source/INSITU_GLO_PHY_TS_DISCRETE_MY_013_001/cmems_obs-ins_glo_phy-temp-sal_my_cora_irr_202511/baltic
+THREADS=8
 RUN=1
 FROM=convert
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    -t) THREADS="$2"; shift 2 ;;
     -s) SCRIPTS="$2"; shift 2 ;;
     -f) FROM="$2"; shift 2 ;;
     -r) RECORDS="$2"; shift 2 ;;
@@ -82,7 +86,8 @@ EOF
   for d in report/clean/markpass report/dedup report/compare; do
     [[ -d "$d" && ! -d "${d}_0_42" ]] && cp -r "$d" "${d}_0_42"
   done
-  "$SCRIPTS/convert_data.sh" -y "$CONVERT"
+  echo "convert: $THREADS threads per ctddump call"
+  "$SCRIPTS/convert_data.sh" -y -t "$THREADS" "$CONVERT"
   "$SCRIPTS/clean_data.sh" -y all
   "$SCRIPTS/dedup_data.sh" -y all
   "$SCRIPTS/compare_data.sh" -y all
