@@ -206,6 +206,58 @@ pub fn create_observation_sequence(time_len: usize, obs_len: usize) -> Result<Ve
     Ok(obs_repeated)
 }
 
+/// Sea-Bird's marker for a bad value, which some producers store as data (it is
+/// not the files' fill value): exactly -9.99e-29, as float32 or float64.
+pub const SEABIRD_BAD: f64 = -9.99e-29;
+
+/// The level column naming the variables that held [`SEABIRD_BAD`].
+pub const COL_BAD_VALUE: &str = "bad_value";
+
+/// `v` is [`SEABIRD_BAD`] as stored (read as `f32`, from a float32 or a float64
+/// variable).
+pub fn is_seabird_bad(v: f32) -> bool {
+    v == SEABIRD_BAD as f32 || v == -9.99e-29_f32
+}
+
+/// Per level, the variables holding [`SEABIRD_BAD`] (`temp`, `psal`, `pres`,
+/// joined by `+`; `""` for none). Temperature and salinity there become NaN,
+/// missing as any other; pressure is only reported. Add depth with
+/// [`mark_bad_value`].
+pub fn take_bad_values(temp: &mut [f32], psal: &mut [f32], pres: &[f32]) -> Vec<String> {
+    let mut out = vec![String::new(); temp.len()];
+    for (i, mark) in out.iter_mut().enumerate() {
+        for (name, hit) in [("temp", is_seabird_bad(temp[i])), ("psal", is_seabird_bad(psal[i])), ("pres", is_seabird_bad(pres[i]))] {
+            if hit {
+                if !mark.is_empty() {
+                    mark.push('+');
+                }
+                mark.push_str(name);
+            }
+        }
+        if is_seabird_bad(temp[i]) {
+            temp[i] = f32::NAN;
+        }
+        if is_seabird_bad(psal[i]) {
+            psal[i] = f32::NAN;
+        }
+    }
+    out
+}
+
+/// Add `name` to the marks of the levels where `values` holds [`SEABIRD_BAD`]
+/// (reported only, the value is kept).
+pub fn mark_bad_value(marks: &mut [String], values: &[f32], name: &str) {
+    for (m, v) in marks.iter_mut().zip(values) {
+        if is_seabird_bad(*v) {
+            if !m.is_empty() {
+                m.push('+');
+            }
+            m.push_str(name);
+        }
+    }
+}
+
+
 /// Keep only the elements where `keep[i]` is `true`, consuming `v`. `v` and `keep`
 /// must have the same length.
 ///
@@ -1458,5 +1510,21 @@ mod tests {
         // Result must always equal time_len × obs_len
         let result = expand_coords_from_indices(&[0, 3], &[1.0_f32, 2.0], 5, 4);
         assert_eq!(result.len(), 20);
+    }
+
+    #[test]
+    fn seabird_bad_value_is_missing_in_temp_and_psal_and_reported_in_pres() {
+        let bad32 = -9.99e-29_f32;
+        let bad64 = (-9.99e-29_f64) as f32;
+        let mut temp = vec![bad32, 10.0, 10.0, f32::NAN];
+        let mut psal = vec![bad64, 35.0, bad32, f32::NAN];
+        let pres = vec![0.0, bad32, 2.0, 3.0];
+        let mut marks = take_bad_values(&mut temp, &mut psal, &pres);
+        mark_bad_value(&mut marks, &[f32::NAN, f32::NAN, f32::NAN, bad32], "deph");
+        assert_eq!(marks, ["temp+psal", "pres", "psal", "deph"]);
+        assert!(temp[0].is_nan() && psal[0].is_nan() && psal[2].is_nan());
+        assert_eq!((temp[1], temp[2], psal[1]), (10.0, 10.0, 35.0));
+        assert_eq!(pres[1], bad32, "pressure is only reported");
+        assert!(!is_seabird_bad(-9.99e-28) && !is_seabird_bad(0.0));
     }
 }

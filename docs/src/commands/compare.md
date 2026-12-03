@@ -34,6 +34,11 @@ the platform code is normally a wanted part of the identity. Pass
 `--no-platform-key` to match on time and position alone, which finds the same
 cast recorded under two different platform codes.
 
+On a file [`markdup`](./markdup.md) marked, a profile linked to another that
+stands for its group (`dup_keep` false) is left out, so each group counts once:
+after [`dedup`](./dedup.md) these are the profiles kept as linked (`record` or
+`values`, from 0.43.1). `--all-linked` counts every profile.
+
 Profiles whose time or position is missing get no key and can never match. They
 are counted separately as `ref_unkeyed_profiles` so a low coverage figure can be
 told apart from a file full of unusable positions.
@@ -83,6 +88,7 @@ the profiles carrying that key in the other file has the same count.
 | `--lon-col <NAME>` | `longitude` | column holding the longitude |
 | `--lat-col <NAME>` | `latitude` | column holding the latitude |
 | `--no-platform-key` | off | match on time and position only |
+| `--all-linked` | off | count linked duplicates too (`dup_keep` false) |
 | `--format <FMT>` | `tsv` | `tsv`, `text`, or `json` |
 
 ## Examples

@@ -19,6 +19,18 @@ from different sources can be merged directly.
 | `temp_qc`, `psal_qc`, `pres_qc`, `deph_qc` | `String` | single-char flag; `""` if missing |
 | `temp_dm`, `psal_dm`, `pres_dm` | `String` | data mode: `R`, `A`, or `D`; `""` when unknown (see below) |
 | `pres_conv`, `deph_conv` | `i8` | `1` = value derived by conversion |
+| `bad_value` | `String` | the variables whose source held Sea-Bird's bad value, -9.99e-29 (`temp`, `psal`, `pres`, `deph`, joined by `+`); `""` otherwise. Temperature and salinity there are set missing; pressure and depth are kept and only reported (from 0.43.1; see [Sea-Bird's bad value](#sea-birds-bad-value)) |
+
+### Sea-Bird's bad value
+
+Some producers store -9.99e-29, Sea-Bird's marker for a bad value, as data. It
+is not the files' fill value, so before 0.43.1 it passed as a number (0 to any
+range test), sometimes flagged good. From 0.43.1 `convert` treats exactly this
+value (as float32 or float64) in temperature and salinity as missing, so
+[`dropna`](./commands/dropna.md) handles those levels as it handles any missing
+value, and names the variable in `bad_value`. In pressure and depth it is only
+named. [`report bad-values`](./commands/report.md#report-bad-values) lists the
+levels per platform and input flag.
 
 From [`markpass`](./commands/markpass.md) on (the cleaned and de-duplicated
 files), four more columns follow `direction`, and the two source columns of
@@ -50,15 +62,18 @@ same on every row of a profile. A fact that cannot be measured is null.
 The `branches` measures show how close a profile came to being marked; see
 [`markpass`](./commands/markpass.md) for the thresholds.
 
-From [`markdup`](./commands/markdup.md) on, four columns follow, also the same
-on every row of a profile:
+From [`markdup`](./commands/markdup.md) on, five columns follow, the same on
+every row of a profile, then two per level:
 
 | Column | Type | Notes |
 |--------|------|-------|
-| `is_dup` | `bool` | the profile is in a duplicate group; `false` after `dedup` |
+| `is_dup` | `bool` | the profile is in a duplicate group; after `dedup`, still linked to a kept profile |
 | `dup_group` | `u32` | the group's id; null outside a group |
-| `dup_reason` | `String` | `record`, `key`, `values`, joined by `+` (from 0.43) |
-| `dup_keep` | `bool` | `dedup` keeps the profile (from 0.43) |
+| `dup_reason` | `String` | `copy`, `record`, `key`, `values`, joined by `+` (from 0.43; `copy` from 0.43.1) |
+| `dup_keep` | `bool` | the profile stands for its group (from 0.43) |
+| `dup_drop` | `bool` | `dedup` drops the profile (from 0.43.1) |
+| `obs_dup` | `String` | the level repeats an earlier pressure of its profile: `copy` (same temperature and salinity), `pres` (other values) or `""`; marked only, never dropped (from 0.43.1) |
+| `obs_dup_of` | `u32` | the `observation_no` of the first level with that pressure; null otherwise (from 0.43.1) |
 
 Pressure and depth are converted to each other with the TEOS-10 (`gsw`)
 routines when only one is present, and the `*_conv` columns flag which values

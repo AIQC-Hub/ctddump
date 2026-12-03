@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+Needs a rerun from the NetCDF (`convert_data.sh all`, then clean, dedup, compare and summary): `convert` changed.
+
+### Added
+- `convert` treats Sea-Bird's bad value, exactly -9.99e-29 (as float32 or float64), in temperature and salinity as missing, so `dropna` handles those levels as any missing value (asked for by nrtqc-diff: about 46,000 levels in 0.42, some flagged good). A new level column `bad_value` names the variables that held it (`temp`, `psal`, `pres`, `deph`, joined by `+`); pressure and depth keep the value and are only named. A level that held it is kept by `convert` even when nothing else is left, so it is counted
+- `report bad-values SRC [DEST]`: per platform, variable and input flag, the levels and profiles that held the value. `convert_data.sh` writes it as `report/convert/<stem>.bad_values.tsv`
+
+### Changed
+- `dedup` drops only the obvious duplicates (asked for by nrtqc-diff: removing data is the one step nobody downstream can undo). It drops the duplicates by date and position as 0.42 did: the records of one file linked as copies count as one profile (0.42 joined them), and of the profiles with one key the one with the most levels is kept, then the first in the file. It drops copies too, keeping the first in the file. Profiles linked as the same record stored again (another binning, shifted or stretched pressures, or different data) or as the same values under another key are all kept, linked by `dup_group` and `dup_reason`
+- A new reason `copy`: two records of one file with the same platform, time and position, the same pressures, and temperature and salinity within 0.01 at every level (identical, or one stored at lower precision, as DESI:2744; their QC flags may differ). `record` now means the other such records. Option `--copy-tolerance` (on `dedup` too; `0` for identical values only)
+- `markdup` adds `dup_drop` (`dedup` drops the profile). `dup_keep` marks the one profile that stands for its group: of those not dropped, the most levels, then the first in the file. QC flags no longer take part (0.43.0 preferred the copy with fewer bad flags, which let producer flags decide which data stay). `dedup` follows `dup_drop`, and on a file marked by 0.43.0 still follows `dup_keep`. After `dedup`, `is_dup` is true where the profile is still linked to another kept profile
+- `markdup` marks repeated levels inside a profile, and drops none: `obs_dup` is `copy` where a level repeats the pressure, temperature and salinity of an earlier level of its profile, `pres` where it repeats only the pressure, and `obs_dup_of` gives that level's `observation_no`. Users decide what to do with them. Its log line counts them
+- The duplicates TSV gains `dup_drop`; the pairs TSV gains `dt_seconds` (the time apart) and `dropped` (`a`, `b`, `both` or empty), and lists `copy` pairs under their own reason
+- `compare` leaves out the profiles linked to another that stands for their group (`dup_keep` false), so a group counts once, as in 0.43.0; `--all-linked` counts them all
+- The summary page's Duplicates by reason table gains a Removed column, and the duplicate stages say what is removed
+
 ## [0.43.0] - 2026-12-03
 
 Needs a rerun from the merge (`convert_data.sh merge`, then clean, dedup, compare and summary); the per-file Parquet of 0.42 can be reused.

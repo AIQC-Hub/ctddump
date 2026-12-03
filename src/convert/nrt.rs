@@ -171,17 +171,19 @@ fn collect_nrt_chunk(
     let filename: Vec<String> = vec![basename.to_string(); vec_size];
 
     // TEMP
-    let (temp, _) = common::get_param_chunk(file, &spec.temp.name, spec, time_offset, time_count, obs_len)?;
+    let (mut temp, _) = common::get_param_chunk(file, &spec.temp.name, spec, time_offset, time_count, obs_len)?;
     let temp_qc: Vec<String> = common::read_qc_chunk(file, &spec.temp.qc, qc_type, time_offset, time_count, obs_len)?;
     let temp_dm: Vec<String> = common::get_dm_value_chunk(file, &spec.temp.dm, &spec.temp.name, dm_fallback, time_offset, time_count, obs_len)?;
 
     // PSAL
-    let (psal, _) = common::get_param_chunk(file, &spec.psal.name, spec, time_offset, time_count, obs_len)?;
+    let (mut psal, _) = common::get_param_chunk(file, &spec.psal.name, spec, time_offset, time_count, obs_len)?;
     let psal_qc: Vec<String> = common::read_qc_chunk(file, &spec.psal.qc, qc_type, time_offset, time_count, obs_len)?;
     let psal_dm: Vec<String> = common::get_dm_value_chunk(file, &spec.psal.dm, &spec.psal.name, dm_fallback, time_offset, time_count, obs_len)?;
 
     // PRES
     let (pres, pres_fill) = common::get_param_chunk(file, &spec.pres.name, spec, time_offset, time_count, obs_len)?;
+    // Sea-Bird's bad value stored as data: temperature and salinity become missing.
+    let mut bad_value = common::take_bad_values(&mut temp, &mut psal, &pres);
     let pres_qc: Vec<String> = common::read_qc_chunk(file, &spec.pres.qc, qc_type, time_offset, time_count, obs_len)?;
     let pres_dm: Vec<String> = common::get_dm_value_chunk(file, &spec.pres.dm, &spec.pres.name, dm_fallback, time_offset, time_count, obs_len)?;
 
@@ -198,6 +200,7 @@ fn collect_nrt_chunk(
     let (converted_pres, converted_pres_qc, converted_pres_dm, pres_conv, converted_deph, converted_deph_qc, deph_conv) =
         if has_deph {
             let (deph, deph_fill) = common::get_param_chunk(file, &spec.deph.name, spec, time_offset, time_count, obs_len)?;
+            common::mark_bad_value(&mut bad_value, &deph, "deph");
             let deph_qc: Vec<String> = common::read_qc_chunk(file, &spec.deph.qc, qc_type, time_offset, time_count, obs_len)?;
             let (cp, cpq, pc) = common::convert_depth_to_pressure(pres.clone(), pres_qc.clone(), deph.clone(), deph_qc.clone(), pres_fill, conversion_latitude.clone());
             let (cd, cdq, dc) = common::convert_pressure_to_depth(deph.clone(), deph_qc.clone(), pres.clone(), pres_qc.clone(), deph_fill, conversion_latitude.clone());
@@ -215,6 +218,7 @@ fn collect_nrt_chunk(
         };
 
     // Drop rows where temp, psal and pres (plus deph, when sourced) are all missing
+    // (a level that held Sea-Bird's bad value stays, so it is counted)
     // — on the raw vectors, before building the DataFrame, to avoid Polars' leaky
     // row-gather (see common::retain_by_mask).
     let keep: Vec<bool> = (0..vec_size)
@@ -223,6 +227,7 @@ fn collect_nrt_chunk(
                 || !psal[i].is_nan()
                 || !converted_pres[i].is_nan()
                 || (has_deph && !converted_deph[i].is_nan())
+                || !bad_value[i].is_empty()
         })
         .collect();
 
@@ -252,6 +257,7 @@ fn collect_nrt_chunk(
     let converted_deph = common::retain_by_mask(converted_deph, &keep);
     let converted_deph_qc = common::retain_by_mask(converted_deph_qc, &keep);
     let deph_conv = common::retain_by_mask(deph_conv, &keep);
+    let bad_value = common::retain_by_mask(bad_value, &keep);
 
     let timestamp_series = Series::new("profile_timestamp".into(), timestamp);
     let df = DataFrame::new(vec![
@@ -281,6 +287,7 @@ fn collect_nrt_chunk(
         Series::new("deph".into(), converted_deph),
         Series::new("deph_qc".into(), converted_deph_qc),
         Series::new("deph_conv".into(), deph_conv),
+        Series::new(common::COL_BAD_VALUE.into(), bad_value),
     ])?;
 
     Ok(df)

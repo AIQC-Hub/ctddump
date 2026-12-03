@@ -5,7 +5,12 @@
 //! - **`record`**: the same file, platform, time and position (and the same
 //!   `up` status). Before 0.43 `concat` joined such records into one profile;
 //!   now `markpres` keeps records that overlap in pressure apart (the same cast
-//!   stored again), and they are duplicates of each other here.
+//!   stored again, at another binning, or different data), and they are linked
+//!   here.
+//! - **`copy`** (0.43.1 on): two such records that are copies, the same
+//!   pressures, and temperature and salinity within
+//!   [`ValuesOpts::copy_tolerance`] (0.01) at every level: identical, or one
+//!   stored at lower precision. Their QC flags may differ.
 //! - **`key`**: the same [`DupKey`] (date and rounded position, see
 //!   [`crate::dupkey`]), the rule of ctddump 0.42 and earlier.
 //! - **`values`**: the same data at nearly the same time and place under a
@@ -13,9 +18,18 @@
 //!   levels, and in pressure order equal temperature and salinity at every level
 //!   ([`ValuesOpts`]).
 //!
-//! Linked profiles form one group (transitively). In each group one profile is
-//! kept: the most levels, then the fewest levels with a bad flag (`3` or `4` in
-//! `temp_qc`, `psal_qc` or `pres_qc`), then the first in the file.
+//! Linked profiles form one group (transitively). `dedup` drops only the
+//! obvious duplicates ([`Prof::drop`], 0.43.1 on):
+//!
+//! - by `key`, as ctddump 0.42 did: a record group counts as one profile (0.42
+//!   joined it), and of the profiles with one key the one with the most levels
+//!   is kept, then the first in the file; the others are dropped whole;
+//! - by `copy`: of copies with the same values the first in the file is kept.
+//!
+//! Profiles linked by `record` or `values` are kept, both of them. In each
+//! group one profile is marked [`Prof::keep`] (`dup_keep`): of those not
+//! dropped, the most levels, then the first in the file. QC flags take no part
+//! in either choice.
 //!
 //! Two streaming passes read the file: pass 1 reduces it to one [`Prof`] per
 //! profile; pass 2 reads the levels of the profiles that need comparing (every
@@ -50,6 +64,9 @@ pub struct ValuesOpts {
     pub pres_tolerance: f64,
     /// ... plus this share of the pressure (a record converted from depth).
     pub pres_share: f64,
+    /// `copy`: records with the same pressures whose temperature and salinity
+    /// differ by at most this at every level (one stored at lower precision).
+    pub copy_tolerance: f64,
 }
 
 impl Default for ValuesOpts {
@@ -62,6 +79,7 @@ impl Default for ValuesOpts {
             tolerance: 0.005,
             pres_tolerance: 0.1,
             pres_share: 0.01,
+            copy_tolerance: 0.01,
         }
     }
 }
@@ -74,6 +92,7 @@ impl ValuesOpts {
             ("--values-tolerance", self.tolerance),
             ("--values-pres-tolerance", self.pres_tolerance),
             ("--values-pres-share", self.pres_share),
+            ("--copy-tolerance", self.copy_tolerance),
         ] {
             if v.is_nan() || v < 0.0 {
                 return Err(format!("{name} must be zero or positive, got {v}").into());
@@ -94,6 +113,7 @@ impl ValuesOpts {
             .with("values_tolerance", self.tolerance)
             .with("values_pres_tolerance", self.pres_tolerance)
             .with("values_pres_share", self.pres_share)
+            .with("copy_tolerance", self.copy_tolerance)
     }
 }
 
@@ -101,8 +121,9 @@ impl ValuesOpts {
 pub const R_RECORD: u8 = 1;
 pub const R_KEY: u8 = 2;
 pub const R_VALUES: u8 = 4;
+pub const R_COPY: u8 = 8;
 /// The reason names, in the order `dup_reason` joins them with `+`.
-pub const REASONS: [(u8, &str); 3] = [(R_RECORD, "record"), (R_KEY, "key"), (R_VALUES, "values")];
+pub const REASONS: [(u8, &str); 4] = [(R_COPY, "copy"), (R_RECORD, "record"), (R_KEY, "key"), (R_VALUES, "values")];
 
 /// The `dup_reason` text for reason bits.
 pub fn reason_str(bits: u8) -> String {
@@ -113,6 +134,7 @@ pub const COL_IS_DUP: &str = "is_dup";
 pub const COL_DUP_GROUP: &str = "dup_group";
 pub const COL_DUP_REASON: &str = "dup_reason";
 pub const COL_DUP_KEEP: &str = "dup_keep";
+pub const COL_DUP_DROP: &str = "dup_drop";
 
 /// One profile, from pass 1.
 #[derive(Debug, Clone)]
@@ -141,8 +163,13 @@ pub struct Prof {
     pub reasons: u8,
     /// The duplicate group (1-based), `None` outside one.
     pub group: Option<u32>,
-    /// `dedup` keeps the profile: the one kept of its group, or not in a group.
+    /// The profile that stands for its group (`dup_keep`): of those not
+    /// dropped, the most levels, then the first in the file; `true` outside a
+    /// group.
     pub keep: bool,
+    /// `dedup` drops the profile (`dup_drop`): a duplicate by `key` or an exact
+    /// `copy`.
+    pub drop: bool,
 }
 
 /// One compared pair, for the pairs TSV: two profiles linked by `record` or
@@ -171,7 +198,18 @@ pub struct Analysis {
 impl Analysis {
     /// Whether `dedup` keeps the profile (unknown profiles are kept).
     pub fn keeps(&self, id: &ProfileId) -> bool {
-        self.index.get(id).is_none_or(|&i| self.profs[i].keep)
+        self.index.get(id).is_none_or(|&i| !self.profs[i].drop)
+    }
+
+    /// Per group, the profiles `dedup` keeps.
+    pub fn survivors(&self) -> HashMap<u32, u32> {
+        let mut m = HashMap::new();
+        for p in self.profs.iter().filter(|p| !p.drop) {
+            if let Some(g) = p.group {
+                *m.entry(g).or_insert(0) += 1;
+            }
+        }
+        m
     }
 }
 
@@ -281,6 +319,7 @@ pub fn analyse(src: &Path, key: &KeyOpts, values: &ValuesOpts) -> Result<Analysi
                                 reasons: 0,
                                 group: None,
                                 keep: true,
+                                drop: false,
                             });
                             a.index.insert(id, j);
                             j
@@ -347,9 +386,6 @@ pub fn analyse(src: &Path, key: &KeyOpts, values: &ValuesOpts) -> Result<Analysi
             uf.union(g[0], i);
             if g.len() > record_size[i] {
                 reasons[i] |= R_KEY;
-            }
-            if record_size[i] > 1 {
-                reasons[i] |= R_RECORD;
             }
         }
     }
@@ -431,6 +467,54 @@ pub fn analyse(src: &Path, key: &KeyOpts, values: &ValuesOpts) -> Result<Analysi
         }
     }
 
+    // `copy` and `record`: each pair of a record group, copies apart.
+    let mut record_pairs = Vec::new();
+    for g in &record_groups {
+        for x in 0..g.len() {
+            for y in x + 1..g.len() {
+                let (i, j) = (g[x].min(g[y]), g[x].max(g[y]));
+                let r = if same_copy(&need[&i], &need[&j], values.copy_tolerance) { R_COPY } else { R_RECORD };
+                reasons[i] |= r;
+                reasons[j] |= r;
+                record_pairs.push((i, j, r));
+            }
+        }
+    }
+
+    // What `dedup` drops. By `key`, as 0.42: a record group is one unit (0.42
+    // joined it into one profile); of the units with one key the one with the
+    // most levels is kept, then the first in the file.
+    let mut unit = (0..n).collect::<Vec<usize>>();
+    for g in &record_groups {
+        let first = *g.iter().min_by_key(|&&i| a.profs[i].order).expect("non-empty");
+        g.iter().for_each(|&i| unit[i] = first);
+    }
+    let mut drop = vec![false; n];
+    for g in keys.values() {
+        let mut units: HashMap<usize, u64> = HashMap::new();
+        for &i in g {
+            *units.entry(unit[i]).or_insert(0) += a.profs[i].n_obs;
+        }
+        if units.len() < 2 {
+            continue;
+        }
+        let best = units
+            .iter()
+            .max_by(|(&u, &nu), (&v, &nv)| nu.cmp(&nv).then(a.profs[v].order.cmp(&a.profs[u].order)))
+            .map(|(&u, _)| u)
+            .expect("two units");
+        for &i in g {
+            drop[i] |= unit[i] != best;
+        }
+    }
+    // By `copy`: of copies the first in the file is kept.
+    for &(i, j, r) in &record_pairs {
+        if r == R_COPY {
+            let later = if a.profs[i].order < a.profs[j].order { j } else { i };
+            drop[later] = true;
+        }
+    }
+
     // Groups: components of two or more, numbered in order of their smallest
     // (key, platform, profile) member.
     let mut comps: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -444,11 +528,13 @@ pub fn analyse(src: &Path, key: &KeyOpts, values: &ValuesOpts) -> Result<Analysi
     }
     groups.sort_by_key(|g| sort_key(&g[0]));
     for (gi, g) in groups.iter().enumerate() {
+        // The profile that stands for the group: of those not dropped (there is
+        // always one), the most levels, then the first in the file.
         let best = *g
             .iter()
             .max_by(|&&x, &&y| {
                 let (px, py) = (&a.profs[x], &a.profs[y]);
-                px.n_obs.cmp(&py.n_obs).then(py.n_bad.cmp(&px.n_bad)).then(py.order.cmp(&px.order))
+                drop[y].cmp(&drop[x]).then(px.n_obs.cmp(&py.n_obs)).then(py.order.cmp(&px.order))
             })
             .expect("non-empty group");
         for &i in g {
@@ -456,19 +542,15 @@ pub fn analyse(src: &Path, key: &KeyOpts, values: &ValuesOpts) -> Result<Analysi
             p.group = Some(gi as u32 + 1);
             p.reasons = reasons[i];
             p.keep = i == best;
+            p.drop = drop[i];
         }
     }
     a.n_groups = groups.len() as u32;
 
     // The pairs compared: every pair of each record group, and the value pairs.
-    for g in &record_groups {
-        for x in 0..g.len() {
-            for y in x + 1..g.len() {
-                let (i, j) = (g[x].min(g[y]), g[x].max(g[y]));
-                let (n_matched, n_qc_diff) = compare_levels(&need[&i], &need[&j], None);
-                a.pairs.push(PairRow { group: a.profs[i].group.unwrap_or(0), reason: R_RECORD, a: i, b: j, n_matched, n_qc_diff });
-            }
-        }
+    for &(i, j, reason) in &record_pairs {
+        let (n_matched, n_qc_diff) = compare_levels(&need[&i], &need[&j], None);
+        a.pairs.push(PairRow { group: a.profs[i].group.unwrap_or(0), reason, a: i, b: j, n_matched, n_qc_diff });
     }
     for &(i, j) in &value_pairs {
         let (n_matched, n_qc_diff) = compare_levels(&need[&i], &need[&j], Some(values));
@@ -526,6 +608,17 @@ fn value_candidates(profs: &[Prof], o: &ValuesOpts) -> Vec<(usize, usize)> {
     }
     out.sort_unstable();
     out
+}
+
+/// Whether two records (levels sorted by pressure) are copies of each other:
+/// the same number of levels, and at every level the same pressure, and
+/// temperature and salinity both missing or within `tol` (a copy stored at
+/// lower precision; 0 asks for identical values). QC flags are not compared.
+fn same_copy(a: &[Level], b: &[Level], tol: f64) -> bool {
+    let same = |x: f32, y: f32| x == y || (x.is_nan() && y.is_nan());
+    // The 1e-6 absorbs f32 rounding (34.77 against 34.78 is 0.0100002).
+    let close = |x: f32, y: f32| same(x, y) || (tol > 0.0 && ((x - y).abs() as f64) <= tol + 1e-6);
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x.pres, y.pres) && close(x.temp, y.temp) && close(x.psal, y.psal))
 }
 
 /// Whether two profiles (levels sorted by pressure) hold the same data: the same
@@ -597,15 +690,25 @@ pub fn write_pairs(path: &Path, a: &Analysis) -> Result<(), Box<dyn Error>> {
     writeln!(
         f,
         "dup_group\treason\tplatform_code_a\tprofile_no_a\tplatform_code_b\tprofile_no_b\tfilename_a\tfilename_b\t\
-         profile_timestamp_a\tprofile_timestamp_b\tn_obs_a\tn_obs_b\tn_bad_a\tn_bad_b\tkept\tn_matched\t\
-         temp_qc_diff\tpsal_qc_diff\tpres_qc_diff"
+         profile_timestamp_a\tprofile_timestamp_b\tdt_seconds\tn_obs_a\tn_obs_b\tn_bad_a\tn_bad_b\tkept\tdropped\t\
+         n_matched\ttemp_qc_diff\tpsal_qc_diff\tpres_qc_diff"
     )?;
     for r in &a.pairs {
         let (p, q) = (&a.profs[r.a], &a.profs[r.b]);
         let kept = if p.keep { "a" } else if q.keep { "b" } else { "" };
+        let dropped = match (p.drop, q.drop) {
+            (true, true) => "both",
+            (true, false) => "a",
+            (false, true) => "b",
+            _ => "",
+        };
+        let dt = match (p.ts_ms, q.ts_ms) {
+            (Some(x), Some(y)) => format!("{}", (x - y).abs() as f64 / 1000.0),
+            _ => String::new(),
+        };
         writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.group,
             reason_str(r.reason),
             p.id.0,
@@ -616,11 +719,13 @@ pub fn write_pairs(path: &Path, a: &Analysis) -> Result<(), Box<dyn Error>> {
             q.filename,
             crate::upcast::fmt_ts(p.ts_ms),
             crate::upcast::fmt_ts(q.ts_ms),
+            dt,
             p.n_obs,
             q.n_obs,
             p.n_bad,
             q.n_bad,
             kept,
+            dropped,
             r.n_matched,
             r.n_qc_diff[0],
             r.n_qc_diff[1],
@@ -662,6 +767,23 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_has_the_same_pressures_and_values_within_the_tolerance() {
+        let a = [lv(1.0, -1.0, 34.77, "111"), lv(2.0, 5.0, f32::NAN, "111")];
+        // Stored at lower precision (DESI:2744), flags differ.
+        let b = [lv(1.0, -1.0099, 34.7709, "141"), lv(2.0, 5.0, f32::NAN, "111")];
+        assert!(same_copy(&a, &b, 0.01));
+        assert!(!same_copy(&a, &b, 0.0), "identical values only");
+        assert!(same_copy(&a, &a, 0.0));
+        // Shifted pressures, a missing value on one side, or a larger difference: not a copy.
+        let shifted = [lv(1.01, -1.0, 34.77, "111"), lv(2.0, 5.0, f32::NAN, "111")];
+        let missing = [lv(1.0, -1.0, f32::NAN, "111"), lv(2.0, 5.0, f32::NAN, "111")];
+        let far = [lv(1.0, -1.02, 34.77, "111"), lv(2.0, 5.0, f32::NAN, "111")];
+        for x in [&shifted, &missing, &far] {
+            assert!(!same_copy(&a, x, 0.01));
+        }
+    }
+
+        #[test]
     fn same_values_tolerates_depth_converted_pressures() {
         let o = ValuesOpts::default();
         let a: Vec<Level> = (0..6).map(|i| lv(i as f32 * 3.0 + 0.2, 5.0 + i as f32, 25.0, "111")).collect();
@@ -688,6 +810,7 @@ mod tests {
     #[test]
     fn reason_names_join_in_order() {
         assert_eq!(reason_str(R_VALUES | R_RECORD), "record+values");
+        assert_eq!(reason_str(R_COPY | R_RECORD | R_KEY), "copy+record+key");
         assert_eq!(reason_str(0), "");
     }
 }

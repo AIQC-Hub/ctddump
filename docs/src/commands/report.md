@@ -8,6 +8,7 @@ on the full down-and-up casts of several products (`report upcast`).
 ```
 ctddump report parquet [--level global|platform|profile] [--format tsv|text|json] <src.parquet> [dest]
 ctddump report yaml    [--format tsv|text|json] <src.yaml> [dest]
+ctddump report bad-values <src.parquet> [dest]
 ctddump report summary [--report-dir report] [--out-dir output] [--format md|html]
                        [--title TEXT] [--note TEXT]... [-o dest] <stem>
 ctddump report upcast  [--report-dir report] [--format md|html] [--title TEXT]
@@ -65,6 +66,29 @@ ctddump report parquet --level platform merged.parquet report.tsv
 ctddump report parquet --level global --format text merged.parquet
 ```
 
+## `report bad-values`
+
+Lists the levels whose source held Sea-Bird's bad value (-9.99e-29) as data,
+from `convert`'s `bad_value` column (from 0.43.1; see
+[Output schema](../output-schema.md#sea-birds-bad-value)). Meant for a
+product's merged Parquet. One TSV row per platform, variable and input flag:
+
+| Column | Meaning |
+|--------|---------|
+| `platform_code` | the platform |
+| `variable` | `temp`, `psal`, `pres` or `deph` |
+| `flag` | the variable's input flag (`temp_qc`, ...) on those levels |
+| `set_missing` | `true` for temperature and salinity (`convert` set them missing), `false` for pressure and depth (kept, reported only) |
+| `levels` | levels |
+| `profiles` | profiles (`platform_code`, `profile_no`) |
+
+A file without the column (converted before 0.43.1) gives the header only.
+`convert_data.sh` writes it as `report/convert/<stem>.bad_values.tsv`.
+
+```bash
+ctddump report bad-values output/convert/nrt_mo_gl.parquet nrt_mo_gl.bad_values.tsv
+```
+
 ## `report yaml`
 
 Summarises a merged header YAML (as produced by [`concat header`](./concat.md)):
@@ -103,7 +127,7 @@ directories:
 | Section | Source file(s) |
 |---------|----------------|
 | File summary | `report/header/<stem>.yaml.tsv` |
-| Conversion | `report/convert/<stem>.parquet.tsv` |
+| Conversion | `report/convert/<stem>.parquet.tsv` (`<stem>.bad_values.tsv` beside it is not read by the page) |
 | Pressure order | `report/convert/checkpres/<stem>.summary.tsv` and `.platforms.tsv` (from `markpres --order-report`) |
 | Direction marks | `report/convert/upcast/<stem>.direction.tsv` (from `markpres --upcast-report`) |
 | Cleaning → Drop bad QC | `report/clean/dropqc/<stem>.parquet.tsv` |

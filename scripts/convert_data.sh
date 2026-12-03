@@ -308,6 +308,13 @@ report_parquet() {  # <src_file> <out_tsv> -- platform-level summary of a merged
   measure "report ${2##*/}" ctddump report parquet --level platform "$1" "$2"
 }
 
+report_bad_values() {  # <src_file> <out_tsv> -- levels that held Sea-Bird's bad value (-9.99e-29)
+  [[ -f "$1" ]] || { log "skip report bad-values (missing $1)"; return 0; }
+  mkdir -p "$(dirname "$2")"
+  log "report bad-values: $1 -> $2"
+  measure "report ${2##*/}" ctddump report bad-values "$1" "$2"
+}
+
 report_yaml() {  # <src_file> <out_tsv> -- summary of a merged header YAML
   [[ -f "$1" ]] || { log "skip report yaml (missing $1)"; return 0; }
   mkdir -p "$(dirname "$2")"
@@ -369,7 +376,9 @@ process_unit() {  # <region> <product: regional|gl|cora>
 # ---- Per-unit reports (summaries of the merged outputs) ------------------
 # Parquet reports use the platform level. Parquet-data summaries land in
 # $REPORT/convert/ and header (YAML) summaries in $REPORT/header/, each named
-# after its source with a .parquet.tsv / .yaml.tsv suffix. (markpres, run by
+# after its source with a .parquet.tsv / .yaml.tsv suffix; <stem>.bad_values.tsv
+# lists the levels whose source held Sea-Bird's bad value (-9.99e-29), which
+# convert set missing in temperature and salinity. (markpres, run by
 # `process` before the merge, writes the pressure order of the per-file Parquet
 # to $REPORT/convert/checkpres/ and the full casts it marked to
 # $REPORT/convert/upcast/.)
@@ -387,6 +396,7 @@ report_unit() {  # <region> <product: regional|gl|cora>
     cora)     stem="cora_${rc}";      sub=cora ;;
   esac
   report_parquet "$P/$stem.parquet" "$RC/$stem.parquet.tsv"
+  report_bad_values "$P/$stem.parquet" "$RC/$stem.bad_values.tsv"
   report_yaml    "$H/$stem.yaml"    "$RH/$stem.yaml.tsv"
 }
 

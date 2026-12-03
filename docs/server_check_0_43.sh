@@ -1,24 +1,28 @@
 #!/usr/bin/env bash
 #
-# server_check_0_43.sh: rerun ctddump's chain with 0.43 from the merge
-# (markpres keeps a cast stored again apart, markdup finds it and the same data
-# under another code, markpass writes the per-profile facts, every file is
-# stamped) on all eight products, and print the tables for the report back to
-# nrtqc-diff (docs/report_back_records.md).
+# server_check_0_43.sh: rerun ctddump's chain with 0.43.1 (markpres keeps a
+# cast stored again apart, markdup finds it and the same data under another
+# code, dedup drops only duplicates by date and position and exact copies,
+# markdup marks repeated levels, convert sets Sea-Bird's bad value missing,
+# markpass writes the per-profile facts, every file is stamped) on all eight
+# products, and print the tables for the report back to nrtqc-diff
+# (docs/report_back_records.md, docs/report_back_dedup.md).
 #
 # Run from the pipeline root (where source/, output/ and report/ live), with
-# ctddump 0.43 on PATH and its scripts in SCRIPTS. The run goes through every
+# ctddump 0.43.1 on PATH and its scripts in SCRIPTS. The run goes through every
 # step: convert (from the NetCDF, or from the merge with -f merge), clean,
 # dedup, compare and summary (the summary pages read compare's reports).
 #
-#   bash server_check_0_43.sh [-s SCRIPTS] [-f FROM] [-r RECORDS] [-l LABELS] [--skip-run]  2>&1 | tee check_0_43.log
+#   bash server_check_0_43.sh [-s SCRIPTS] [-f FROM] [-r RECORDS] [-l LABELS] [-c CORA_BO] [--skip-run]  2>&1 | tee check_0_43.log
 #
-# -s SCRIPTS   the 0.43 pipeline scripts
+# -s SCRIPTS   the 0.43.1 pipeline scripts
 #              (default: /localscratch/takaya/workspace/ctddump/scripts)
 # -f FROM      convert: from the NetCDF, `convert_data.sh all` (default)
 #              merge: reuse the per-file Parquet, `convert_data.sh merge`
 # -r RECORDS   nrtqc-diff's handoff_ctddump_records.tsv (optional)
 # -l LABELS    nrtqc-diff's handoff_ctddump_review_labels.tsv (optional)
+# -c CORA_BO   the Baltic CORA NetCDF (default:
+#              source/INSITU_GLO_PHY_TS_DISCRETE_MY_013_001/cmems_obs-ins_glo_phy-temp-sal_my_cora_irr_202511/baltic)
 # --skip-run   print the tables from an existing run
 #
 # Before the run, the 0.42 profiles of output/dedup/markdup are saved to
@@ -31,6 +35,7 @@ set -euo pipefail
 SCRIPTS=/localscratch/takaya/workspace/ctddump/scripts
 RECORDS=""
 LABELS=""
+CORA_BO=source/INSITU_GLO_PHY_TS_DISCRETE_MY_013_001/cmems_obs-ins_glo_phy-temp-sal_my_cora_irr_202511/baltic
 RUN=1
 FROM=convert
 while [[ $# -gt 0 ]]; do
@@ -39,6 +44,7 @@ while [[ $# -gt 0 ]]; do
     -f) FROM="$2"; shift 2 ;;
     -r) RECORDS="$2"; shift 2 ;;
     -l) LABELS="$2"; shift 2 ;;
+    -c) CORA_BO="$2"; shift 2 ;;
     --skip-run) RUN=0; shift ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
@@ -54,8 +60,8 @@ ctddump --version
 python3 -c "import polars" || { echo "python3 has no polars." >&2; exit 1; }
 
 if [[ "$RUN" == 1 ]]; then
-  if ! ctddump markpres --help 2>/dev/null | grep -q -- --no-split-records; then
-    echo "ctddump on PATH ($(command -v ctddump)) has no markpres --no-split-records: install 0.43 first." >&2
+  if ! ctddump report bad-values --help >/dev/null 2>&1; then
+    echo "ctddump on PATH ($(command -v ctddump)) has no report bad-values: install 0.43.1 first." >&2
     exit 1
   fi
   for f in convert_data.sh clean_data.sh dedup_data.sh compare_data.sh summary_data.sh; do
@@ -135,3 +141,29 @@ args=("$CHECK")
 [[ -n "$RECORDS" ]] && args+=(-r "$RECORDS")
 [[ -n "$LABELS" ]] && args+=(-l "$LABELS")
 python3 "$HERE/server_check_0_43.py" "${args[@]}"
+
+# Request 3: the Baltic CORA code pairs found by values, against the metadata
+# each profile carries in the source NetCDF.
+echo
+echo "== Baltic CORA values pairs across codes: the source metadata of both profiles"
+if command -v ncdump >/dev/null && [[ -f output/dedup/markdup/cora_bo.pairs.tsv && -d "$CORA_BO" ]]; then
+  python3 "$HERE/server_check_0_43_baltic.py" output/dedup/markdup/cora_bo.pairs.tsv "$CORA_BO" "$CHECK/baltic_meta.tsv"
+else
+  echo "skipped: needs ncdump, output/dedup/markdup/cora_bo.pairs.tsv and $CORA_BO"
+fi
+
+# Request 5: Sea-Bird's bad value (-9.99e-29) stored as data.
+echo
+echo "== Sea-Bird's bad value: levels and profiles per product (report/convert/<stem>.bad_values.tsv)"
+printf '%-10s %-8s %10s %10s\n' stem variable levels profiles*
+echo '   (*summed over input flags: a profile with two flags counts twice)'
+for s in $STEMS; do
+  f=report/convert/$s.bad_values.tsv
+  [[ -f "$f" ]] || { echo "$s: no $f"; continue; }
+  awk -F'\t' -v s="$s" 'NR>1 {n[$2]+=$5; p[$2]+=$6} END {for (v in n) printf "%-10s %-8s %10d %10d\n", s, v, n[v], p[v]}' "$f" | sort
+done
+echo "   per platform and input flag:"
+for s in $STEMS; do
+  f=report/convert/$s.bad_values.tsv
+  [[ -f "$f" ]] && awk -F'\t' -v s="$s" 'NR>1 {print s "\t" $0}' "$f"
+done | column -t -s $'\t'

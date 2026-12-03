@@ -34,8 +34,8 @@ Two families of source files are supported:
 | [`dropna`](./commands/dropna.md) | Drop profiles that are entirely NA in any of `temp`/`psal`/`pres`. |
 | [`dropqc`](./commands/dropqc.md) | Drop profiles flagged bad in `time_qc` or `position_qc`. |
 | [`markpass`](./commands/markpass.md) | Mark every profile `down`, `up` or `mixed` (two or more passes in one profile), keeping the upcasts `markpres` separated (or dropping them, also as `droppres`), and count the casts. |
-| [`markdup`](./commands/markdup.md) | Mark duplicate profiles (the same record, date and position, or values) with `is_dup`, `dup_group`, `dup_reason` and `dup_keep`. |
-| [`dedup`](./commands/dedup.md) | Remove duplicate profiles, keeping the copy `markdup` chose. |
+| [`markdup`](./commands/markdup.md) | Mark duplicate profiles (the same record, date and position, or values) with `is_dup`, `dup_group`, `dup_reason`, `dup_keep` and `dup_drop`. |
+| [`dedup`](./commands/dedup.md) | Remove the duplicates `markdup` marked to drop (by date and position, and exact copies). |
 | [`compare`](./commands/compare.md) | Report how far each of two Parquet files covers the other's platforms and profiles. |
 | [`sqlite`](./commands/sqlite.md) | Export a Parquet file to a SQLite database (platform, profile, observation tables). |
 | [`completions`](./completions.md) | Print a shell tab-completion script for bash, zsh, fish, elvish, or powershell. |

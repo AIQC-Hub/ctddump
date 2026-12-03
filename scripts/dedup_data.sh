@@ -4,9 +4,9 @@
 # ctddump, for the Arctic, Baltic, and Mediterranean seas. Four steps run in
 # order, each reading the previous step's output:
 #
-#   markdup   Mark duplicate profiles (is_dup, dup_group, dup_reason, dup_keep) + dups and pairs TSVs.
+#   markdup   Mark duplicate profiles (is_dup, dup_group, dup_reason, dup_keep, dup_drop) + dups and pairs TSVs.
 #   report    Summarise the marked Parquet (with duplicate counts) as TSV.
-#   dedup     Remove duplicates, keeping the copy markdup chose (dup_keep).
+#   dedup     Remove the duplicates markdup marked to drop (dup_drop): by date and position, and copies.
 #   report    Summarise the de-duplicated Parquet as TSV.
 #
 # Duplicates are the same cast stored again: by profile_timestamp (date only),
