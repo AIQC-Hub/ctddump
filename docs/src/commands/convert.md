@@ -38,5 +38,9 @@ ctddump convert nrt_ar --config my_preset.toml input.nc output.parquet
 ctddump convert nrt_bo --no-deph-source input.nc output.parquet
 ```
 
+Levels whose temperature or salinity holds Sea-Bird's bad value (-9.99e-29)
+as data get it set missing, and are named in `bad_value` (from 0.43.1; see
+[Output schema](../output-schema.md#sea-birds-bad-value)).
+
 See [Configuration](../configuration.md) for the available flags and the TOML
 format, and [Output schema](../output-schema.md) for the columns produced.

@@ -209,7 +209,7 @@ pub enum Commands {
         /// Output Parquet file
         dest: PathBuf,
     },
-    /// Mark duplicate profiles (the same record stored again, the same date and position, the same values) with is_dup, dup_group, dup_reason and dup_keep
+    /// Mark duplicate profiles (a copy with the same values, the same record stored again, the same date and position, the same values under another key) with is_dup, dup_group, dup_reason, dup_keep and dup_drop; mark repeated levels inside a profile (obs_dup, obs_dup_of) without dropping them
     #[command(name = "markdup")]
     Markdup {
         /// strftime format applied to profile_timestamp for the key (default: date only)
@@ -229,14 +229,14 @@ pub enum Commands {
         pairs: Option<PathBuf>,
         /// Source Parquet file
         src: PathBuf,
-        /// Output Parquet file (adds is_dup, dup_group, dup_reason and dup_keep)
+        /// Output Parquet file (adds is_dup, dup_group, dup_reason, dup_keep and dup_drop)
         dest: PathBuf,
         /// Output TSV listing the duplicated profiles
         dups: PathBuf,
     },
-    /// Remove duplicate profiles, keeping one per group: markdup's choice
-    /// (dup_keep) when the file has it, else the most levels, then the fewest
-    /// bad flags, then the first
+    /// Remove the obvious duplicate profiles: by date and position (as 0.42)
+    /// and copies with the same values; profiles linked otherwise stay. Follows markdup's
+    /// dup_drop when the file has it
     #[command(name = "dedup")]
     Dedup {
         /// strftime format applied to profile_timestamp for the key (default: date only)
@@ -282,6 +282,10 @@ pub enum Commands {
         /// Match on time and position only, ignoring the platform code
         #[arg(long)]
         no_platform_key: bool,
+        /// Count every profile, also those markdup linked to another that
+        /// stands for their group (dup_keep false); by default they are left out
+        #[arg(long)]
+        all_linked: bool,
         /// Output format
         #[arg(long, value_enum, default_value_t = ReportFormat::Tsv)]
         format: ReportFormat,
@@ -368,6 +372,17 @@ pub enum ReportSubcommand {
         /// Source Parquet file
         src: PathBuf,
         /// Output file (default: stdout)
+        dest: Option<PathBuf>,
+    },
+    /// List the levels whose source held Sea-Bird's bad value (-9.99e-29) as
+    /// data, from convert's bad_value column: per platform, variable and input
+    /// flag, the levels and profiles (temperature and salinity were set missing,
+    /// pressure and depth only reported)
+    #[command(name = "bad-values")]
+    BadValues {
+        /// Source Parquet file (a product's merged Parquet)
+        src: PathBuf,
+        /// Output TSV (default: stdout)
         dest: Option<PathBuf>,
     },
     /// Summarise a YAML header file
@@ -1128,6 +1143,11 @@ pub struct ValuesArgs {
     /// --values-pres-tolerance (pressures converted from depth)
     #[arg(long, value_name = "FRACTION", default_value_t = 0.01)]
     pub values_pres_share: f64,
+    /// Copy (`copy`, dropped by dedup): records of one file with the same
+    /// pressures whose temperature and salinity differ by at most this at every
+    /// level (a copy stored at lower precision); 0 for identical values only
+    #[arg(long, value_name = "VALUE", default_value_t = 0.01)]
+    pub copy_tolerance: f64,
 }
 
 impl ValuesArgs {
@@ -1140,6 +1160,7 @@ impl ValuesArgs {
             tolerance: self.values_tolerance,
             pres_tolerance: self.values_pres_tolerance,
             pres_share: self.values_pres_share,
+            copy_tolerance: self.copy_tolerance,
         }
     }
 }

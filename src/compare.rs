@@ -12,6 +12,10 @@
 //! fraction of it. The second file is the reference in the first row, the first
 //! file in the second.
 //!
+//! On a file `markdup` marked, the profiles linked to another that stands for
+//! their group (`dup_keep` false: those `dedup` keeps as linked, 0.43.1 on)
+//! are left out, so a group counts once (`--all-linked` counts them all).
+//!
 //! Memory is bounded the same way as `markdup`: each file is streamed in
 //! `chunk_rows()` slices and reduced to one record per profile, so the peak is
 //! proportional to the profile count, not the observation count.
@@ -46,6 +50,10 @@ pub struct CompareOpts {
     /// When false the key is time and position only, so the same cast matched
     /// under two different platform codes still counts as common.
     pub use_platform: bool,
+    /// Leave out the profiles `markdup` linked to another that stands for
+    /// their group (`dup_keep` false), so each group counts once. Without the
+    /// column every profile counts.
+    pub skip_linked: bool,
 }
 
 impl Default for CompareOpts {
@@ -57,6 +65,7 @@ impl Default for CompareOpts {
             lon_col: "longitude".to_string(),
             lat_col: "latitude".to_string(),
             use_platform: true,
+            skip_linked: true,
         }
     }
 }
@@ -254,6 +263,9 @@ fn scan_file(opts: &CompareOpts, src: &Path) -> Result<Scanned, Box<dyn Error>> 
     let mut profiles: HashMap<(String, u32), (Option<CmpKey>, u64)> = HashMap::new();
     let mut platforms: HashSet<String> = HashSet::new();
 
+    let skip = opts.skip_linked && empty.schema().contains(crate::dupgroups::COL_DUP_KEEP);
+    let keep_expr = if skip { col(crate::dupgroups::COL_DUP_KEEP).fill_null(true) } else { lit(true) }.alias("_keep");
+
     let time_expr = match time_kind {
         TimeKind::Days1950 => col(opts.time_col.as_str()).cast(DataType::Float64).alias("_t"),
         TimeKind::Datetime => col(opts.time_col.as_str()).cast(DataType::Int64).alias("_t"),
@@ -271,8 +283,10 @@ fn scan_file(opts: &CompareOpts, src: &Path) -> Result<Scanned, Box<dyn Error>> 
                 time_expr.clone(),
                 col(opts.lon_col.as_str()).cast(DataType::Float64).alias("_lon"),
                 col(opts.lat_col.as_str()).cast(DataType::Float64).alias("_lat"),
+                keep_expr.clone(),
             ])
             .collect()?;
+        let keep = df.column("_keep")?.bool()?;
 
         let pc = df.column("_pc")?.str()?;
         let pn = df.column("_pn")?.u32()?;
@@ -283,6 +297,9 @@ fn scan_file(opts: &CompareOpts, src: &Path) -> Result<Scanned, Box<dyn Error>> 
         let t_ms = if time_kind == TimeKind::Datetime { Some(df.column("_t")?.i64()?) } else { None };
 
         for i in 0..df.height() {
+            if !keep.get(i).unwrap_or(true) {
+                continue;
+            }
             let platform = pc.get(i).unwrap_or("").to_string();
             let id = (platform.clone(), pn.get(i).unwrap_or(0));
             let entry = profiles.entry(id).or_insert_with(|| {

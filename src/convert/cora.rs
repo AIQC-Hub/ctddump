@@ -109,21 +109,24 @@ fn collect_cora_chunk(
     let data_mode: Vec<String> = common::get_dm_coordinate_value_chunk(file, &spec.data_mode, spec.dm_fallback(), prof_offset, prof_count, n_levels)?;
 
     // TEMP
-    let (temp, _) = common::get_param_chunk(file, &spec.temp.name, spec, prof_offset, prof_count, n_levels)?;
+    let (mut temp, _) = common::get_param_chunk(file, &spec.temp.name, spec, prof_offset, prof_count, n_levels)?;
     let temp_qc: Vec<String> = common::read_qc_chunk(file, &spec.temp.qc, qc_type, prof_offset, prof_count, n_levels)?;
 
     // PSAL
-    let (psal, _) = common::get_param_chunk(file, &spec.psal.name, spec, prof_offset, prof_count, n_levels)?;
+    let (mut psal, _) = common::get_param_chunk(file, &spec.psal.name, spec, prof_offset, prof_count, n_levels)?;
     let psal_qc: Vec<String> = common::read_qc_chunk(file, &spec.psal.qc, qc_type, prof_offset, prof_count, n_levels)?;
 
     // PRES
     let (pres, pres_fill) = common::get_param_chunk(file, &spec.pres.name, spec, prof_offset, prof_count, n_levels)?;
+    // Sea-Bird's bad value stored as data: temperature and salinity become missing.
+    let mut bad_value = common::take_bad_values(&mut temp, &mut psal, &pres);
     let pres_qc: Vec<String> = common::read_qc_chunk(file, &spec.pres.qc, qc_type, prof_offset, prof_count, n_levels)?;
 
     // DEPH: bidirectional conversion if source has DEPH; otherwise fill with NaN
     let (converted_pres, converted_pres_qc, pres_conv, converted_deph, converted_deph_qc, deph_conv) =
         if has_deph_source {
             let (deph, deph_fill) = common::get_param_chunk(file, &spec.deph.name, spec, prof_offset, prof_count, n_levels)?;
+            common::mark_bad_value(&mut bad_value, &deph, "deph");
             let deph_qc: Vec<String> = common::read_qc_chunk(file, &spec.deph.qc, qc_type, prof_offset, prof_count, n_levels)?;
             let (cp, cpq, pc) = common::convert_depth_to_pressure(pres.clone(), pres_qc.clone(), deph.clone(), deph_qc.clone(), pres_fill, latitude.clone());
             let (cd, cdq, dc) = common::convert_pressure_to_depth(deph.clone(), deph_qc.clone(), pres.clone(), pres_qc.clone(), deph_fill, latitude.clone());
@@ -141,11 +144,12 @@ fn collect_cora_chunk(
     let profile_longitude: Vec<f64> = vec![f64::NAN; vec_size];
     let profile_latitude: Vec<f64> = vec![f64::NAN; vec_size];
 
-    // Drop rows where temp, psal and pres are all missing — on the raw vectors,
+    // Drop rows where temp, psal and pres are all missing (a level that held
+    // Sea-Bird's bad value stays, so it is counted) — on the raw vectors,
     // before building the DataFrame, to avoid Polars' leaky row-gather (see
     // common::retain_by_mask).
     let keep: Vec<bool> = (0..vec_size)
-        .map(|i| !temp[i].is_nan() || !psal[i].is_nan() || !converted_pres[i].is_nan())
+        .map(|i| !temp[i].is_nan() || !psal[i].is_nan() || !converted_pres[i].is_nan() || !bad_value[i].is_empty())
         .collect();
 
     let platform_code = common::retain_by_mask(platform_code, &keep);
@@ -172,6 +176,7 @@ fn collect_cora_chunk(
     let converted_deph = common::retain_by_mask(converted_deph, &keep);
     let converted_deph_qc = common::retain_by_mask(converted_deph_qc, &keep);
     let deph_conv = common::retain_by_mask(deph_conv, &keep);
+    let bad_value = common::retain_by_mask(bad_value, &keep);
 
     let timestamp_series = Series::new("profile_timestamp".into(), timestamp);
     let df = DataFrame::new(vec![
@@ -201,6 +206,7 @@ fn collect_cora_chunk(
         Series::new("deph".into(), converted_deph),
         Series::new("deph_qc".into(), converted_deph_qc),
         Series::new("deph_conv".into(), deph_conv),
+        Series::new(common::COL_BAD_VALUE.into(), bad_value),
     ])?;
 
     Ok(df)

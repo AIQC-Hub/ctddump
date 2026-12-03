@@ -34,7 +34,7 @@ def prof43(s):
     if not os.path.exists(p):
         lf = pl.scan_parquet(f'output/dedup/markdup/{s}.parquet')
         cols = lf.collect_schema().names()
-        keep = ['cast_pass', 'mixed_by', 'is_dup', 'dup_group', 'dup_reason', 'dup_keep'] + [c for c in FACTS if c in cols]
+        keep = ['cast_pass', 'mixed_by', 'is_dup', 'dup_group', 'dup_reason', 'dup_keep'] + [c for c in ['dup_drop'] + FACTS if c in cols]
         (lf.group_by('platform_code', 'profile_no')
          .agg(pl.col('filename').first(), *[pl.col(c).first() for c in keep], pl.len().alias('n_obs'))
          .collect(engine='streaming').write_parquet(p))
@@ -49,6 +49,8 @@ rec = {}
 for s in S:
     if os.path.exists(f'output/dedup/markdup/{s}.parquet'):
         new[s], rec[s] = prof43(s)
+        if 'dup_drop' not in new[s].columns:  # marked by 0.43.0: dedup kept dup_keep
+            new[s] = new[s].with_columns((~pl.col('dup_keep')).alias('dup_drop'))
 
 # The metadata of one file of the run.
 for s in S:
@@ -75,10 +77,10 @@ for s in S:
         profiles43=n.height,
         dup43=int(n['is_dup'].sum()),
         groups43=n['dup_group'].drop_nulls().n_unique(),
-        removed43=int((~n['dup_keep']).sum()),
+        removed43=int(n['dup_drop'].sum()),
         mixed43=int((n['cast_pass'] == 'mixed').sum()),
-        mixed43_kept=int(((n['cast_pass'] == 'mixed') & n['dup_keep']).sum()),
-        profiles43_after=int(n['dup_keep'].sum()),
+        mixed43_kept=int(((n['cast_pass'] == 'mixed') & ~n['dup_drop']).sum()),
+        profiles43_after=int((~n['dup_drop']).sum()),
     ))
 print(pl.DataFrame(rows))
 
@@ -112,15 +114,15 @@ if a.records:
         x = (ts.select('platform_code', 'profile_no', 'filename', 'relation', pl.col('cast_pass').alias('tsv_pass'), pl.col('src_profile_nos').str.split(',').alias('sp'))
              .explode('sp').with_columns(pl.col('sp').cast(pl.UInt32).alias('src_profile_no'))
              .join(rec[s].select('platform_code', 'filename', 'src_profile_no', pl.col('profile_no').alias('p43')), on=['platform_code', 'filename', 'src_profile_no'], how='left')
-             .join(new[s].select('platform_code', pl.col('profile_no').alias('p43'), 'cast_pass', 'dup_group', 'dup_reason', 'dup_keep'), on=['platform_code', 'p43'], how='left')
+             .join(new[s].select('platform_code', pl.col('profile_no').alias('p43'), 'cast_pass', 'dup_group', 'dup_reason', 'dup_keep', 'dup_drop'), on=['platform_code', 'p43'], how='left')
              # A record that holds a downcast and an upcast is in two profiles,
              # in 0.42 too: count only the profiles of the same pass.
              .filter(pl.when(pl.col('tsv_pass') == 'up').then(pl.col('cast_pass') != 'down').otherwise(pl.col('cast_pass') != 'up')))
         g = x.group_by('platform_code', 'profile_no', 'relation').agg(
             pl.col('p43').drop_nulls().n_unique().alias('n43'),
             pl.col('dup_group').drop_nulls().n_unique().alias('n_groups'),
-            pl.col('dup_reason').drop_nulls().str.contains('record').any().alias('by_record'),
-            pl.col('p43').filter(pl.col('dup_keep')).n_unique().alias('n_kept'),
+            pl.col('dup_reason').drop_nulls().str.contains('record|copy').any().alias('by_record'),
+            pl.col('p43').filter(~pl.col('dup_drop')).n_unique().alias('n_kept'),
             (pl.col('cast_pass') == 'mixed').any().alias('mixed43'))
         g = g.join(old[s].select('platform_code', 'profile_no', pl.col('cast_pass').alias('p42')), on=['platform_code', 'profile_no'], how='left') if s in old else g.with_columns(pl.lit(None).alias('p42'))
         g.with_columns(pl.lit(s).alias('stem')).write_parquet(f'{C}/records_{s}.parquet')
@@ -136,7 +138,13 @@ if a.records:
             pl.col('mixed43').sum().alias('mixed43')).with_columns(pl.lit(s).alias('stem')))
     print(pl.concat(out).select('stem', pl.exclude('stem')).sort('stem', 'relation'))
 
-head('T5 Pairs per product (markdup --pairs): record and values, values across platform codes')
+head('T2b Profiles in groups by reason, per product: dropped by dedup and kept (0.43.1: only key and copy drop)')
+print(pl.concat([new[s].filter(pl.col('dup_group').is_not_null()).group_by('dup_reason').agg(
+    pl.len().alias('profiles'), pl.col('dup_drop').sum().alias('dropped'), (~pl.col('dup_drop')).sum().alias('kept'),
+    (~pl.col('dup_drop') & ~pl.col('dup_keep')).sum().alias('kept_linked')).with_columns(pl.lit(s).alias('stem')) for s in new])
+      .select('stem', pl.exclude('stem')).sort('stem', 'dup_reason'))
+
+head('T5 Pairs per product (markdup --pairs): copy, record and values, values across platform codes')
 qc = []
 for s in new:
     f = f'output/dedup/markdup/{s}.pairs.tsv'
@@ -160,6 +168,32 @@ if qc:
     print(q.filter((pl.col('reason') == 'values') & (pl.col('platform_code_a') != pl.col('platform_code_b')))
           .group_by('stem', 'platform_code_a', 'platform_code_b').len().sort('len', descending=True).head(20))
     q.filter('qc_differs').write_csv(f'{C}/qc_differs.tsv', separator='\t')
+    if 'dt_seconds' in q.columns:
+        head('T5b values pairs: time apart and level count, per product')
+        v = q.filter(pl.col('reason') == 'values').with_columns(pl.col('dt_seconds').cast(pl.Float64))
+        print(v.group_by('stem').agg(
+            pl.len().alias('pairs'), (pl.col('platform_code_a') != pl.col('platform_code_b')).sum().alias('across_codes'),
+            (pl.col('dt_seconds') < 60).sum().alias('same_minute'), pl.col('dt_seconds').is_between(60, 3600, closed='left').sum().alias('under_1h'),
+            (pl.col('dt_seconds') >= 3600).sum().alias('1h_to_24h'), (pl.col('n_obs_a') < 10).sum().alias('under_10_levels'),
+            ((pl.col('n_obs_a') < 10) & (pl.col('dt_seconds') >= 3600)).sum().alias('under_10_and_1h_plus')).sort('stem'))
+
+head('T10 FMCY by year at each step (Mediterranean GL NRT and CORA): profiles/with a pressure')
+FM = [('per-file', 'output/convert/mo/gl/GL_PR_CT_FMCY.parquet'), ('marked', 'output/convert/marked/mo/gl/GL_PR_CT_FMCY.parquet')]
+for st in ['nrt_mo_gl', 'cora_mo']:
+    FM += [(f'{st} merged', f'output/convert/{st}.parquet')] + [(f'{st} {d}', f'output/clean/{d}/{st}.parquet') for d in ['dropqc', 'filter', 'markpass', 'dropna']] \
+        + [(f'{st} {d}', f'output/dedup/{d}/{st}.parquet') for d in ['markdup', 'dedup']]
+fm = []
+for label, f in FM:
+    if not os.path.exists(f):
+        print(label, 'no', f)
+        continue
+    t = (pl.scan_parquet(f).filter(pl.col('platform_code') == 'FMCY').group_by('profile_no')
+         .agg(pl.col('profile_timestamp').first().dt.year().alias('year'), pl.col('pres').is_not_nan().any().alias('has_pres'))
+         .collect(engine='streaming'))
+    fm.append(t.group_by('year').agg(pl.len().alias('n'), pl.col('has_pres').sum().alias('pres')).with_columns(pl.lit(label).alias('step')))
+if fm:
+    x = pl.concat(fm).with_columns(pl.format('{}/{}', 'n', 'pres').alias('v'))
+    print(x.pivot(on='year', index='step', values='v', sort_columns=True).fill_null('-'))
 
 NAMED = [('cora_bo', '58GD', 5029, 'check'), ('nrt_ar_gl', 'DBFP', 13225, 'check'), ('cora_bo', 'SNGH', 187, 'check'),
          ('cora_ar', 'TFEA', 2690, 'check'), ('cora_ar', 'VRBI2', 609, 'check'),
@@ -177,7 +211,7 @@ for s, pc, no, why in NAMED:
     r = rec[s].filter((pl.col('platform_code') == pc) & (pl.col('profile_no') == no)).select('filename', 'src_profile_no')
     same = rec[s].join(r, on=['filename', 'src_profile_no']).filter(pl.col('platform_code') == pc)['profile_no'].unique().to_list()
     print(f'{why:10s} {s} {pc}:{no}  0.42 {o}')
-    cols = ['profile_no', 'cast_pass', 'mixed_by', 'dup_group', 'dup_reason', 'dup_keep', 'n_obs'] + [c for c in ['pres_density_ratio', 'branches_temp_sep', 'branches_temp_ratio', 'branches_psal_sep', 'branches_psal_ratio'] if c in new[s].columns]
+    cols = ['profile_no', 'cast_pass', 'mixed_by', 'dup_group', 'dup_reason', 'dup_keep', 'dup_drop', 'n_obs'] + [c for c in ['pres_density_ratio', 'branches_temp_sep', 'branches_temp_ratio', 'branches_psal_sep', 'branches_psal_ratio'] if c in new[s].columns]
     print(new[s].filter((pl.col('platform_code') == pc) & pl.col('profile_no').is_in(sorted(set(same) | {no}))).select(cols).sort('profile_no'))
 
 head('T8 SHIP marked dense, and Baltic NRT branches, 0.43')
@@ -206,3 +240,20 @@ if a.labels:
     print(L.filter((pl.col('label') == 'ok') & (pl.col('group') == 'clean') & (pl.col('p43') == 'mixed')))
     print('   every label whose mark changed:')
     print(L.filter((pl.col('p42') == 'mixed') != (pl.col('p43') == 'mixed')).sort('label', 'id'))
+
+head('T11 Repeated levels inside a profile (obs_dup, 0.43.1: marked, not dropped), after dedup')
+R = []
+for s in S:
+    f = f'output/dedup/dedup/{s}.parquet'
+    if not os.path.exists(f) or 'obs_dup' not in pl.scan_parquet(f).collect_schema().names():
+        continue
+    d = (pl.scan_parquet(f).filter(pl.col('obs_dup') != '')
+         .select('platform_code', 'profile_no', 'obs_dup').collect(engine='streaming'))
+    n = pl.scan_parquet(f).select(pl.len()).collect().item()
+    R.append(dict(product=s, levels=n, copy=(d['obs_dup'] == 'copy').sum(), pres=(d['obs_dup'] == 'pres').sum(),
+                  profiles=d.select('platform_code', 'profile_no').unique().height, platforms=d['platform_code'].n_unique()))
+    top = d.group_by('platform_code').agg((pl.col('obs_dup') == 'copy').sum().alias('copy'), (pl.col('obs_dup') == 'pres').sum().alias('pres'),
+                                          pl.col('profile_no').n_unique().alias('profiles')).sort(pl.col('copy') + pl.col('pres'), descending=True).head(5)
+    print(s, 'top platforms:', top.rows())
+if R:
+    print(pl.DataFrame(R))

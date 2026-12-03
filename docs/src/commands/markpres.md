@@ -124,7 +124,8 @@ as overlapping), else it starts a new part. Every row gets its record's part
 in `src_part`: `0` for the first, `1`, `2`, ... for the copies. The merge
 makes each copy a profile of its own (see
 [Row order and numbering](../output-schema.md#row-order-and-numbering)), and
-[`markdup`](./markdup.md) marks them as duplicates (`record`).
+[`markdup`](./markdup.md) links them as duplicates (`copy` for a copy with the
+same values, `record` otherwise); [`dedup`](./dedup.md) drops only the copies.
 
 The first part keeps the profile's number, and is a complete record when the
 group has one.

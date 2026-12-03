@@ -130,19 +130,26 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
         }
         Commands::Markdup { time_format, decimals, round_mode, values, pairs, src, dest, dups } => {
             let opts = dupkey::KeyOpts { time_format, decimals, round_mode };
-            let a = markdup::run(&opts, &values.opts(), &src, &dest, &dups, pairs.as_deref())?;
+            let (a, lv) = markdup::run(&opts, &values.opts(), &src, &dest, &dups, pairs.as_deref())?;
             let n_dup = a.profs.iter().filter(|p| p.group.is_some()).count();
-            let n_drop = a.profs.iter().filter(|p| !p.keep).count();
+            let n_drop = a.profs.iter().filter(|p| p.drop).count();
             let by = |r: u8| a.profs.iter().filter(|p| p.reasons & r != 0).count();
             eprintln!(
-                "{} of {} profiles in {} duplicate groups ({} by record, {} by key, {} by values); dedup drops {}.",
+                "{} of {} profiles in {} duplicate groups ({} by copy, {} by record, {} by key, {} by values); dedup drops {}.",
                 n_dup,
                 a.profs.len(),
                 a.n_groups,
+                by(dupgroups::R_COPY),
                 by(dupgroups::R_RECORD),
                 by(dupgroups::R_KEY),
                 by(dupgroups::R_VALUES),
                 n_drop
+            );
+            eprintln!(
+                "{} levels in {} profiles repeat an earlier pressure of their profile ({} with the same values); marked in obs_dup, none dropped.",
+                lv.copy + lv.pres,
+                lv.profiles,
+                lv.copy
             );
             Ok(Config { module: "markdup".to_string(), target: "parquet".to_string(), args: vec![] })
         }
@@ -160,6 +167,7 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
             lon_col,
             lat_col,
             no_platform_key,
+            all_linked,
             format,
             a,
             b,
@@ -172,6 +180,7 @@ pub fn run(cli: Cli) -> Result<Config, Box<dyn Error>> {
                 lon_col,
                 lat_col,
                 use_platform: !no_platform_key,
+                skip_linked: !all_linked,
             };
             compare::run(&opts, format, &a, &b, dest.as_deref())?;
             Ok(Config { module: "compare".to_string(), target: "parquet".to_string(), args: vec![] })
@@ -390,6 +399,10 @@ fn dispatch_report(subcommand: ReportSubcommand) -> Result<Config, Box<dyn Error
         ReportSubcommand::Parquet { level, format, src, dest } => {
             report::parquet::run(level, format, &src, dest.as_deref())?;
             Ok(Config { module: "report".to_string(), target: "parquet".to_string(), args: vec![] })
+        }
+        ReportSubcommand::BadValues { src, dest } => {
+            report::bad_values::run(&src, dest.as_deref())?;
+            Ok(Config { module: "report".to_string(), target: "bad-values".to_string(), args: vec![] })
         }
         ReportSubcommand::Yaml { format, src, dest } => {
             report::yaml::run(format, &src, dest.as_deref())?;

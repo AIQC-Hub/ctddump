@@ -347,13 +347,14 @@ const DESC_FILTER: &str = "Keeps the profiles inside the region's bounding box. 
 
 const DESC_BBOX: &str = "The area the kept profiles cover, in degrees. \"Original\" is the area before cleaning.";
 
-const DESC_DEDUP: &str = "These stages find profiles taken at the same time and place, and keep one of each. \
-    Profiles match on date and rounded position, across all platforms.";
+const DESC_DEDUP: &str = "These stages find duplicate profiles, across all platforms. Only the obvious ones are \
+    removed. The others are kept and marked as linked.";
 
-const DESC_MARKDUP: &str = "Marks every profile that is the same cast as another: the same date and position, the \
-    same record stored again, or the same values. Nothing is removed here.";
+const DESC_MARKDUP: &str = "Marks every profile that is the same cast as another: a copy with the same values, the \
+    same record stored again, the same date and position, or the same values. Nothing is removed here.";
 
-const DESC_DUP_REASONS: &str = "Why profiles are in a duplicate group. A group can have more than one reason.";
+const DESC_DUP_REASONS: &str = "Why profiles are in a duplicate group. A group can have more than one reason. \
+    \"Removed\" counts the profiles the next stage removes.";
 
 const DESC_DUPS_WITHIN: &str = "Duplicates under one platform code: a platform reporting the same cast more than once.";
 
@@ -363,11 +364,12 @@ const DESC_DUPS_ACROSS: &str = "Duplicates under different platform codes: the s
 const DESC_GROUP_SIZES: &str = "How many profiles each duplicate group holds. Groups larger than 10 are counted in the \
     last row.";
 
-const DESC_REMOVE_DUPS: &str = "Keeps one profile of each duplicate group: the one with the most observations, then the \
-    fewest bad QC flags, then the first one. Profiles with no time or position are always kept.";
+const DESC_REMOVE_DUPS: &str = "Removes the obvious duplicates. Of profiles with the same date and position, it keeps \
+    the one with the most observations, then the first one. Of copies with the same values, it keeps the first. Profiles linked in \
+    other ways are all kept.";
 
 const DESC_COMPARE: &str = "How much of this product the other products in the region also hold. Profiles match on \
-    date and rounded position. Coverage goes one way: a larger product can hold all of this \
+    date and rounded position. Linked duplicates count once. Coverage goes one way: a larger product can hold all of this \
     one, while this one holds only part of it.";
 
 const DESC_COMPARE_TOTALS: &str = "The totals the shares below are based on. Profiles without a key have no time or \
@@ -1392,15 +1394,21 @@ fn markdup_section(
 fn reason_table(t: &Tsv) -> Option<Table> {
     let ri = t.col("dup_reason")?;
     let gi = t.col("dup_group");
-    let mut by: BTreeMap<String, (HashSet<String>, u64)> = BTreeMap::new();
+    // `dup_drop` from 0.43.1 on.
+    let di = t.col("dup_drop");
+    let mut by: BTreeMap<String, (HashSet<String>, u64, u64)> = BTreeMap::new();
     for r in &t.rows {
         let reason = r.get(ri).cloned().unwrap_or_default();
         let e = by.entry(reason).or_default();
         e.0.insert(gi.and_then(|i| r.get(i)).cloned().unwrap_or_default());
         e.1 += 1;
+        if di.and_then(|i| r.get(i)).is_some_and(|v| v == "true") {
+            e.2 += 1;
+        }
     }
     let total: u64 = by.values().map(|v| v.1).sum();
     let part = |r: &str| match r {
+        "copy" => "copy with the same values".to_string(),
         "record" => "same record stored again".to_string(),
         "key" => "same date and position".to_string(),
         "values" => "same values".to_string(),
@@ -1413,14 +1421,19 @@ fn reason_table(t: &Tsv) -> Option<Table> {
     };
     let rows = by
         .iter()
-        .map(|(r, (g, n))| vec![label(r), fmt_int(g.len() as u64), fmt_int(*n), fmt_pct(pct(*n, total))])
+        .map(|(r, (g, n, d))| {
+            let mut row = vec![label(r), fmt_int(g.len() as u64), fmt_int(*n), fmt_pct(pct(*n, total))];
+            if di.is_some() {
+                row.push(fmt_int(*d));
+            }
+            row
+        })
         .collect();
-    Some(Table {
-        title: Some("Duplicates by reason".into()),
-        desc: DESC_DUP_REASONS.into(),
-        headers: vec!["Reason".into(), "Groups".into(), "Profiles".into(), "% of duplicates".into()],
-        rows,
-    })
+    let mut headers = vec!["Reason".into(), "Groups".into(), "Profiles".into(), "% of duplicates".into()];
+    if di.is_some() {
+        headers.push("Removed".into());
+    }
+    Some(Table { title: Some("Duplicates by reason".into()), desc: DESC_DUP_REASONS.into(), headers, rows })
 }
 
 /// How many profiles each duplicate group holds. Sizes above `GROUP_SIZE_CAP`
