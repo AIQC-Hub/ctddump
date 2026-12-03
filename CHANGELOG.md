@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.43.1] - 2026-12-03
+
 Needs a rerun from the NetCDF (`convert_data.sh all`, then clean, dedup, compare and summary): `convert` changed.
 
 ### Added
@@ -513,7 +515,8 @@ Needs a rerun from the merge (`convert_data.sh merge`, then clean, dedup, compar
 
 Initial import.
 
-[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.43.0...HEAD
+[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.43.1...HEAD
+[0.43.1]: https://github.com/AIQC-Hub/ctddump/compare/v0.43.0...v0.43.1
 [0.43.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.42.1...v0.43.0
 [0.42.1]: https://github.com/AIQC-Hub/ctddump/compare/v0.42.0...v0.42.1
 [0.42.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.41.0...v0.42.0
