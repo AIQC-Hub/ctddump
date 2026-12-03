@@ -299,7 +299,7 @@ scripts/clean_data.sh -y all baltic         # skip the prompt, Baltic only
 
 Removes duplicate profiles from the cleaned data. Commands: `markdup`, `report`,
 `dedup`, `all` *(default)*. It reads `output/clean/dropna`, writes marked data to
-`output/dedup/markdup/` (plus a duplicates TSV) and de-duplicated data to
+`output/dedup/markdup/` (plus a duplicates TSV and, from 0.43, the pairs TSV `<stem>.pairs.tsv`) and de-duplicated data to
 `output/dedup/dedup/`, with summaries under `report/dedup/{markdup,dedup}/`.
 
 ```bash

@@ -340,11 +340,20 @@ pub fn run(src: &Path, dest: Option<&Path>, opts: &Opts) -> Result<Option<Totals
         eprintln!("Upcasts: {} cast(s) marked, {} level(s) in their upcasts.", found.casts.len(), levels);
     }
     eprintln!("Passes: {} record(s) hold two or more passes in their stored order.", found.passes.len());
+    if opts.upcast.split_records {
+        let split = found.splits.iter().filter(|r| r.case == upcast::SplitCase::Split && r.part > 0).count();
+        let joined = found.splits.iter().filter(|r| r.case == upcast::SplitCase::KeptJoined).count();
+        eprintln!(
+            "Records: {} record(s) overlap others of their group and become profiles of their own; {} overlapping record(s) kept joined.",
+            split, joined
+        );
+    }
     if let Some(prefix) = &opts.upcast_report {
         upcast::write_reports(prefix, Some(&opts.upcast), &mut found, true)?;
         upcast::write_directions(prefix, &found.directions)?;
         upcast::write_direction_files(prefix, &found.direction_files)?;
         upcast::write_passes(prefix, &mut found.passes)?;
+        upcast::write_splits(prefix, &mut found.splits)?;
     }
     Ok(Some(totals))
 }
@@ -577,13 +586,28 @@ fn process_file(path: &Path, dest: Option<&Path>, opts: &Opts) -> Result<FileRes
     let mut fr = check_file(path, opts)?;
     if dest.is_some() || opts.upcast_report.is_some() {
         fr.found = mark_file(path, dest, &opts.upcast)?;
+        if let Some(d) = dest {
+            crate::meta::stamp(d, &step(opts), &[path])?;
+        }
     }
     Ok(fr)
 }
 
+/// The settings stamped into each marked file.
+fn step(opts: &Opts) -> crate::meta::Step {
+    let u = &opts.upcast;
+    crate::meta::Step::new("markpres")
+        .with("upcast", u.mode.as_str())
+        .with("min_upcast_levels", u.min_levels)
+        .with("min_upcast_rise", u.min_rise)
+        .with("min_upcast_dbar", u.min_dbar)
+        .with("direction_split", u.direction_split)
+        .with("split_records", u.split_records)
+}
+
 /// The mark columns for rows `off..off + n`: the four of
-/// [`upcast::MARK_COLUMNS`], with `src_direction` and `src_pass` after the
-/// source numbers.
+/// [`upcast::MARK_COLUMNS`], with `src_direction`, `src_pass` and `src_part`
+/// after the source numbers.
 fn mark_series(
     src_pn: &[u32],
     src_obs: &[Option<u32>],
@@ -600,6 +624,7 @@ fn mark_series(
         Series::new(upcast::COL_SRC_OBSERVATION_NO.into(), &src_obs[r.clone()]),
         Series::new(upcast::COL_SRC_DIRECTION.into(), &src_dir[r.clone()]),
         Series::new(upcast::COL_SRC_PASS.into(), pass),
+        Series::new(upcast::COL_SRC_PART.into(), &marks.part[r.clone()]),
         Series::new(upcast::COL_OUTCOME.into(), oc),
         Series::new(upcast::COL_IS_UPCAST.into(), &marks.is_upcast[r]),
     ]
@@ -613,7 +638,7 @@ fn mark_file(path: &Path, dest: Option<&Path>, cfg: &UpcastConfig) -> Result<Fou
     };
     let empty = scan()?.slice(0, 0).collect()?;
     let schema = empty.schema();
-    if let Some(c) = upcast::MARK_COLUMNS.iter().chain(&[upcast::COL_SRC_DIRECTION, upcast::COL_SRC_PASS]).find(|c| schema.contains(c)) {
+    if let Some(c) = upcast::MARK_COLUMNS.iter().chain(&[upcast::COL_SRC_DIRECTION, upcast::COL_SRC_PASS, upcast::COL_SRC_PART]).find(|c| schema.contains(c)) {
         return Err(format!("already has the `{c}` column: it was marked before").into());
     }
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();

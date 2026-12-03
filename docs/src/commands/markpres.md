@@ -108,6 +108,32 @@ its profile `mixed` by `stored`. A short reversal (heave, a stray surface
 level, the one or two levels of a jump back) separates passes but is not one,
 so it marks nothing. The records are listed in `<prefix>.passes.tsv`.
 
+### The same cast stored again
+
+Records of one file with the same platform, time and position are joined into
+one profile by the merge. Some of them are not parts of one cast but the same
+cast stored again: the same levels, or levels shifted a few tenths of a dbar,
+or stretched about 1% (depth stored as pressure). Joined, such copies look
+like two passes. From 0.43, `markpres` keeps them apart.
+
+The records of such a group are taken one by one, those with both
+temperature and salinity first and otherwise in stored order, the upcast rows
+apart from the others. A record joins the first part whose records it does not
+overlap in pressure (touching at one level is allowed; the same range counts
+as overlapping), else it starts a new part. Every row gets its record's part
+in `src_part`: `0` for the first, `1`, `2`, ... for the copies. The merge
+makes each copy a profile of its own (see
+[Row order and numbering](../output-schema.md#row-order-and-numbering)), and
+[`markdup`](./markdup.md) marks them as duplicates (`record`).
+
+The first part keeps the profile's number, and is a complete record when the
+group has one.
+One exception keeps a group joined: when no part would hold every variable the
+group has (a temperature record and a salinity record of one cast), since
+`dropna` would drop them all. A copy with less (only the pressures, or only the
+temperature) is split off; `dropna` may drop it, and the complete part keeps
+the data. `--no-split-records` joins every record, as before 0.43.
+
 ### Direction marks: the producer's claim
 
 Some files say themselves which way each record was taken: the per-record
@@ -150,7 +176,7 @@ mind when reading it:
 
 ### The marked copy
 
-Each file is copied with six extra columns, which `concat convert` carries
+Each file is copied with seven extra columns, which `concat convert` carries
 through the merge and `markpass` removes:
 
 | Column | Type | Meaning |
@@ -161,12 +187,13 @@ through the merge and `markpass` removes:
 | `src_pass` | `String` | the row's pass: `down`, `up` (the merge keeps these rows apart, as a profile of their own), `mixed` (two or more passes in the record) or `whole` (a full cast kept whole) |
 | `upcast_outcome` | `String` | the record's outcome: `trimmed`, `dropped`, `kept_down`, `kept_up_only`, `kept_whole`, `mark_up`, `mark_down` or `sorted` (`trimmed` and `dropped` name what `markpass --upcast drop` does) |
 | `is_upcast` | `bool` | `true` for a level of a separated upcast |
+| `src_part` | `u32` | `0`, or which copy of its group the record is (see [The same cast stored again](#the-same-cast-stored-again)); 0.43 on |
 
 The merge renumbers `profile_no` and `observation_no`, but the two `src_`
 columns keep the source values, so the stored order of any record can be
 rebuilt from the merged or cleaned file (sort by `filename`, `src_profile_no`,
 `src_observation_no`): `markpass` keeps these two columns (from 0.42) and
-removes the other four. A file that already has these columns is refused.
+removes the other five. A file that already has these columns is refused.
 
 ## Options
 
@@ -174,8 +201,9 @@ removes the other four. A file that already has these columns is refused.
 |--------|---------|---------|
 | `--pattern <GLOB>` | `*.parquet` | Filename glob used when `<src>` is a directory |
 | `-t, --threads <N>` | all cores | Number of files processed in parallel; the outputs are the same for any value |
-| `--upcast drop\|keep` | `drop` | `drop` finds the full casts and marks their upcasts (what happens to them is `markpass`'s `--upcast`); `keep` finds none, so both passes are kept and sorted together, as in ctddump 0.37.2, and only marked |
+| `--upcast drop\|keep` | `drop` | `drop` finds the full casts and marks their upcasts (what happens to them is `markpass`'s `--upcast`); `keep` finds none, so both passes are kept and sorted together, as in ctddump 0.37.2, and only marked (records that overlap in pressure are still kept apart, unless `--no-split-records`) |
 | `--no-direction-split` | off | Do not split a group of `D` and `A` records by the marks |
+| `--no-split-records` | off | Join records of one time and position that overlap in pressure, as before 0.43 |
 | `--min-upcast-levels <N>` | `5` | Fewest levels a pass needs to count as a downcast or an upcast |
 | `--min-upcast-rise <FRACTION>` | `0.5` | Smallest rise of an upcast (and descent of a downcast), as a fraction of the record's pressure range |
 | `--min-upcast-dbar <DBAR>` | `5` | Smallest rise of an upcast (and descent of a downcast), in dbar |
@@ -235,7 +263,7 @@ Three tab-separated files, named after the prefix:
 
 ## The upcast report
 
-Six tab-separated files, named after the prefix, over whole files (before any
+Seven tab-separated files, named after the prefix, over whole files (before any
 region or QC filter; [`markpass`](./markpass.md) counts the casts that are kept):
 
 | File | Content |
@@ -246,6 +274,7 @@ region or QC filter; [`markpass`](./markpass.md) counts the casts that are kept)
 | `<prefix>.measures.tsv` | One row per record the check looked at, including those it left alone: every record of a group in which some record has levels after its deepest (no other group can be handled, at any setting). A marked record outside those groups, such as a plain downcast marked `A`, is not listed here; `<prefix>.direction.tsv` counts every record. Columns: `filename`, `platform_code`, `profile_no`, `profile_timestamp`, `longitude`, `latitude`, `n_obs` (stored rows), `n_pres` (levels with a pressure), `pres_first`, `pres_last`, `pres_min`, `pres_max`, `deepest_index` (0-based, into the levels with a pressure), `n_after`, `descent_dbar`, `descent_share`, `rise_dbar`, `rise_share`, `class` (`full`, `down`, `up` or `neither`), `outcome`, `direction` (the record's mark: `A`, `D`, `U`, `fill` or `none`), then `pres_min_before` and `pres_min_after` (the shallowest level before and after the deepest, empty when there is none) and `n_rows_after` (stored rows after the deepest, the rows a trim marks), and `n_temp_down`, `n_temp_up`, `n_psal_down`, `n_psal_up` (levels with a pressure and a valid temperature or salinity, down to and including the deepest level, and after it). With these, the thresholds can be set in the gaps of the distributions, and `upcast-recount` can decide the records again at other settings. |
 | `<prefix>.passes.tsv` | The records whose stored order holds two or more passes: `filename`, `platform_code`, `profile_no`, `profile_timestamp`, `longitude`, `latitude`, `n_pres`, `pres_min`, `pres_max`, `passes` (in stored order, e.g. `down,down`), `outcome`, `direction`. Written by `markpres` only. |
 | `<prefix>.direction.tsv` | Every record (not only the measured ones), counted by `platform_code`, `direction` (the mark: `A`, `D`, `U`, `fill` for a fill cell, `none` when the file has no direction variable; before 0.42, empty for both), `stored` and `class`, one row per combination that occurs, with `n_records`. `stored` is the record's order by its first and last pressure: `down` when the last is deeper, `up` when it is shallower, `flat` when they are equal, `no_pres` without a pressure. `class` is as in the measures (`full`, `down`, `up`, `neither`), or `no_pres`. A record marked `A` but stored `down`, or marked `D` but stored `up`, is one where the mark and the pressures disagree. Written by `markpres` only (`upcast-recount` sees only the measured records). |
+| `<prefix>.records.tsv` | One row per record of every group whose records overlap in pressure (0.43 on): `filename`, `platform_code`, `profile_timestamp`, `longitude`, `latitude`, `pass` (`up` for the rows of separated upcasts, `down` for the others), `profile_no` (in the source file), `part`, `n_pres`, `pres_min`, `pres_max`, and `case`: `split` (the records went to their parts) or `kept_joined` (kept in part 0 by the exception above). Written by `markpres` only. |
 | `<prefix>.direction_files.tsv` | One row per source file and platform (0.42 on): `filename`, `platform_code`, `direction_variable` (`yes` when the file has a direction variable, `no` otherwise), `n_records`, and the records by mark, `n_a`, `n_d`, `n_u`, `n_fill`, `n_none`. Which files have the variable, and which records of those hold a fill cell. Written by `markpres` only. |
 
 Levels count stored rows, including rows without a pressure; the merge drops

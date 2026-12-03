@@ -15,7 +15,9 @@ fn netcdf_to_parquet(
 ) -> Result<(), Box<dyn Error>> {
     let file = netcdf::open(&convert_config.src_file)?;
     let basename = common::get_base_file_name(&convert_config.src_file)?;
-    write_parquet(&file, &basename, &convert_config.target_file, nrt_config, &SourceSpec::nrt())
+    write_parquet(&file, &basename, &convert_config.target_file, nrt_config, &SourceSpec::nrt())?;
+    let step = crate::meta::Step::new("convert").with("format", "nrt").with("config", nrt_config);
+    crate::meta::stamp(std::path::Path::new(&convert_config.target_file), &step, &[] as &[&std::path::Path])
 }
 
 /// Length of dimension `name`, or an error naming it.

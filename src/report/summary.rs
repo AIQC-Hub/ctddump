@@ -350,8 +350,10 @@ const DESC_BBOX: &str = "The area the kept profiles cover, in degrees. \"Origina
 const DESC_DEDUP: &str = "These stages find profiles taken at the same time and place, and keep one of each. \
     Profiles match on date and rounded position, across all platforms.";
 
-const DESC_MARKDUP: &str = "Marks every profile that shares its date and position with another. Nothing is removed \
-    here.";
+const DESC_MARKDUP: &str = "Marks every profile that is the same cast as another: the same date and position, the \
+    same record stored again, or the same values. Nothing is removed here.";
+
+const DESC_DUP_REASONS: &str = "Why profiles are in a duplicate group. A group can have more than one reason.";
 
 const DESC_DUPS_WITHIN: &str = "Duplicates under one platform code: a platform reporting the same cast more than once.";
 
@@ -361,8 +363,8 @@ const DESC_DUPS_ACROSS: &str = "Duplicates under different platform codes: the s
 const DESC_GROUP_SIZES: &str = "How many profiles each duplicate group holds. Groups larger than 10 are counted in the \
     last row.";
 
-const DESC_REMOVE_DUPS: &str = "Keeps one profile of each duplicate group: the one with the most observations (the first \
-    one on a tie). Profiles with no time or position are always kept.";
+const DESC_REMOVE_DUPS: &str = "Keeps one profile of each duplicate group: the one with the most observations, then the \
+    fewest bad QC flags, then the first one. Profiles with no time or position are always kept.";
 
 const DESC_COMPARE: &str = "How much of this product the other products in the region also hold. Profiles match on \
     date and rounded position. Coverage goes one way: a larger product can hold all of this \
@@ -1371,6 +1373,9 @@ fn markdup_section(
             total_obs,
         ));
         tables.push(group_size_table(&groups, total_profiles));
+        if let Some(t) = reason_table(&dups) {
+            tables.push(t);
+        }
     }
 
     Ok(Section {
@@ -1379,6 +1384,42 @@ fn markdup_section(
         desc: DESC_MARKDUP.into(),
         files,
         tables,
+    })
+}
+
+/// Groups and profiles by `dup_reason` (0.43 and later; `None` for an older
+/// `.dups.tsv`, which has no such column).
+fn reason_table(t: &Tsv) -> Option<Table> {
+    let ri = t.col("dup_reason")?;
+    let gi = t.col("dup_group");
+    let mut by: BTreeMap<String, (HashSet<String>, u64)> = BTreeMap::new();
+    for r in &t.rows {
+        let reason = r.get(ri).cloned().unwrap_or_default();
+        let e = by.entry(reason).or_default();
+        e.0.insert(gi.and_then(|i| r.get(i)).cloned().unwrap_or_default());
+        e.1 += 1;
+    }
+    let total: u64 = by.values().map(|v| v.1).sum();
+    let part = |r: &str| match r {
+        "record" => "same record stored again".to_string(),
+        "key" => "same date and position".to_string(),
+        "values" => "same values".to_string(),
+        other => other.to_string(),
+    };
+    let label = |r: &str| {
+        let s = r.split('+').map(part).collect::<Vec<_>>().join(", ");
+        let mut c = s.chars();
+        c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    };
+    let rows = by
+        .iter()
+        .map(|(r, (g, n))| vec![label(r), fmt_int(g.len() as u64), fmt_int(*n), fmt_pct(pct(*n, total))])
+        .collect();
+    Some(Table {
+        title: Some("Duplicates by reason".into()),
+        desc: DESC_DUP_REASONS.into(),
+        headers: vec!["Reason".into(), "Groups".into(), "Profiles".into(), "% of duplicates".into()],
+        rows,
     })
 }
 

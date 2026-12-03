@@ -100,11 +100,20 @@ fn keep_separates_the_upcasts_and_marks_every_profile() {
     let (p, _) = profile(&df.clone().lazy().filter(col("cast_pass").eq(lit("up"))).collect().unwrap(), "FULL", T0);
     assert!(is_sorted(&p) && p.len() == 147);
 
-    // The marks sit after `direction` when there is one, else at the end; the
-    // columns of markpres are gone but for the record's source numbers.
+    // The marks sit after `direction` when there is one, else at the end,
+    // followed by the per-profile facts (0.43); the columns of markpres are
+    // gone but for the record's source numbers.
     let names: Vec<String> = df.get_column_names().iter().map(|s| s.to_string()).collect();
-    assert_eq!(&names[names.len() - 4..], ["cast_pass", "mixed_by", "pass_severity", "pass_reason"]);
-    for c in ["upcast_outcome", "is_upcast", "src_direction", "src_pass"] {
+    let facts = ctddump::markpass::FACT_COLUMNS;
+    assert_eq!(&names[names.len() - facts.len() - 4..names.len() - facts.len()], ["cast_pass", "mixed_by", "pass_severity", "pass_reason"]);
+    assert_eq!(&names[names.len() - facts.len()..], facts);
+    // `pres_source` is null without `pres_conv`; the branches measures are
+    // null on the up profiles (not tested).
+    assert_eq!(df.column("pres_source").unwrap().null_count(), df.height());
+    let up = df.clone().lazy().filter(col("cast_pass").eq(lit("up"))).collect().unwrap();
+    assert_eq!(up.column("branches_temp_sep").unwrap().null_count(), up.height());
+    assert_eq!(up.column("n_pres").unwrap().null_count(), 0);
+    for c in ["upcast_outcome", "is_upcast", "src_direction", "src_pass", "src_part"] {
         assert!(df.column(c).is_err(), "{c}");
     }
     // The full cast in one record: the downcast keeps 1..k and the upcast
@@ -214,11 +223,16 @@ fn a_and_d_records_stored_down_are_split_by_the_marks() {
     let cp = tsv_rows(&with(&casts, ".profiles.tsv"));
     assert_eq!((cp[0]["case"].as_str(), cp[0]["profile_no_dropped"].as_str()), ("split_by_mark", "2"));
 
-    // Without the split, they are one profile, and the two passes 0.02 dbar
-    // apart in pressure interleave (no test finds them here: `temp` is a row
-    // counter, not water).
+    // Without the split by marks, the two records overlap in pressure, so
+    // markpres still keeps them apart (0.43): two `down` profiles.
     let out2 = dir.path().join("out2.parquet");
     pipeline(&src, &out2, &["--no-direction-split"], &[]);
+    assert_eq!(marks(&read(&out2), "FMCY", T0), [m("down", "", 150), m("down", "", 140)]);
+    // Without either, they are one profile, and the two passes 0.02 dbar apart
+    // in pressure interleave (no test finds them here: `temp` is a row counter,
+    // not water).
+    let out2 = dir.path().join("out2b.parquet");
+    pipeline(&src, &out2, &["--no-direction-split", "--no-split-records"], &[]);
     let df2 = read(&out2);
     assert_eq!(marks(&df2, "FMCY", T0).len(), 1);
     assert_eq!(marks(&df2, "FMCY", T0)[0].2, 290);
@@ -306,8 +320,10 @@ fn repeats_and_zigzags_mark_merged_profiles() {
     assert_eq!(marks(&df, "A", T0 + 3_600_000), [m("down", "", 100)]);
     // Passes on the same levels also alternate about the line between
     // neighbours, so test 3 finds them too (as EGES:121).
-    // Test 4 finds both too: two smooth branches 0.05 and 0.1 apart.
-    assert_eq!(marks(&df, "A", T0 + 7_200_000), [m("mixed", "repeat+zigzag+branches", 200)]);
+    // Test 4 finds the second: two smooth branches 0.1 apart. The first, 0.05
+    // apart, is under 4 steps of these values' resolution (0.0167, a step of
+    // the smooth ramp) on regular pressure steps, so test 4 leaves it (0.43).
+    assert_eq!(marks(&df, "A", T0 + 7_200_000), [m("mixed", "repeat+zigzag", 200)]);
     assert_eq!(marks(&df, "A", T0 + 10_800_000), [m("mixed", "zigzag+branches", 200)]);
 
     let pr = tsv_rows(&with(&rep, ".profiles.tsv"));
@@ -318,7 +334,7 @@ fn repeats_and_zigzags_mark_merged_profiles() {
     let s = &tsv_rows(&with(&rep, ".summary.tsv"))[0];
     assert_eq!((s["n_mixed"].as_str(), s["n_repeat"].as_str(), s["n_zigzag"].as_str()), ("2", "1", "2"));
 
-    assert_eq!((s["n_branches"].as_str(), s["n_dense"].as_str()), ("2", "0"));
+    assert_eq!((s["n_branches"].as_str(), s["n_dense"].as_str()), ("1", "0"));
     assert!(pr[1]["branches_temp_ratio"].parse::<f64>().unwrap() < 0.1);
 
     // The settings are options: a larger offset misses the zigzag, a larger
@@ -337,6 +353,42 @@ fn repeats_and_zigzags_mark_merged_profiles() {
         out3.to_str().unwrap(),
     ]);
     assert_eq!(marks(&read(&out3), "A", T0 + 10_800_000), [m("down", "", 200)]);
+}
+
+#[test]
+fn dense_skips_a_catch_all_code() {
+    // 21 casts on a 1 dbar grid and one at twice their density on irregular
+    // steps, under a ship's code and under SHIP: test 5 marks the dense one,
+    // but not under SHIP (a catch-all code), unless --dense-skip says otherwise.
+    let dir = tempfile::tempdir().unwrap();
+    let merged = dir.path().join("merged.parquet");
+    let mut profiles: Vec<Merged> = Vec::new();
+    for code in ["SHIP", "VESSEL"] {
+        for no in 1..=21 {
+            let p: Vec<f32> = (1..=60).map(|i| i as f32).collect();
+            let (t, s) = water(&p, 0.0);
+            profiles.push((code, no, p, t, s));
+        }
+        let p: Vec<f32> = (0..120).map(|i| 1.0 + (i / 2) as f32 + if i % 2 == 1 { 0.2 } else { 0.0 }).collect();
+        let (t, s) = water(&p, 0.0);
+        profiles.push((code, 22, p, t, s));
+    }
+    write_merged(&merged, &profiles);
+    let run = |extra: &[&str], name: &str| {
+        let out = dir.path().join(name);
+        let mut args = vec!["markpass"];
+        args.extend(extra);
+        args.extend([merged.to_str().unwrap(), out.to_str().unwrap()]);
+        dispatch(&args);
+        read(&out)
+    };
+    let df = run(&[], "a.parquet");
+    assert_eq!(marks(&df, "VESSEL", T0 + 22 * 3_600_000), [m("mixed", "dense", 120)]);
+    assert_eq!(marks(&df, "SHIP", T0 + 22 * 3_600_000), [m("down", "", 120)]);
+    let df = run(&["--dense-skip", ""], "b.parquet");
+    assert_eq!(marks(&df, "SHIP", T0 + 22 * 3_600_000), [m("mixed", "dense", 120)]);
+    let df = run(&["--dense-skip", "SHIP,VESSEL"], "c.parquet");
+    assert_eq!(marks(&df, "VESSEL", T0 + 22 * 3_600_000), [m("down", "", 120)]);
 }
 
 #[test]

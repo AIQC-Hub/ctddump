@@ -309,8 +309,11 @@ fn generic_without_mapping_matches_nrt_ar() {
     handle_dispatch(&["convert".into(), "nrt_ar".into(), s(src), s(&nrt)]).unwrap();
     convert(None, &[], src, &generic).unwrap();
 
-    // Same writer, same data: the files must be byte-identical.
-    assert!(std::fs::read(&nrt).unwrap() == std::fs::read(&generic).unwrap(), "generic output differs from nrt_ar");
+    // Same writer, same data. The files differ only in their stamp (0.43), whose
+    // settings name the format.
+    assert!(read(&nrt).equals_missing(&read(&generic)), "generic output differs from nrt_ar");
+    let kv = |p: &Path| ctddump::meta::read_kv(p).unwrap().into_iter().find(|(k, _)| k == "ctddump_step").unwrap().1;
+    assert_eq!((kv(&nrt), kv(&generic)), (Some("convert".to_string()), Some("convert".to_string())));
 }
 
 fn expect_error(map_body: &str, write: impl Fn(&Path), needle: &str) {

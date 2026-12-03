@@ -15,7 +15,7 @@ ctddump droppres [--report <PREFIX>] [--pass-report <PREFIX>] [test settings] <s
 `<src>` is a merged Parquet file built from per-file Parquet that went through
 [`markpres`](./markpres.md). Its rows carry `markpres`'s columns
 (`src_profile_no`, `src_observation_no`, `src_direction`, `src_pass`,
-`upcast_outcome`, `is_upcast`), and the merge kept each upcast `markpres`
+`upcast_outcome`, `is_upcast`, and from 0.43 `src_part`), and the merge kept each upcast `markpres`
 separated as a profile of its own. A file without them is accepted in keep mode
 (with a note): only the tests on the sorted profile run, and no cast is
 counted. A file marked by 0.38 to 0.40 has no `src_pass`: the stored-order test
@@ -34,6 +34,14 @@ Four columns are added after `direction` (at the end when there is none), and
 | `pass_severity` | `String` | Whether a user can tell the profile's passes apart from the file (0.42 on): `error` for every `mixed` profile, `warning`, or `""`. |
 | `pass_reason` | `String` | Why, as codes joined by `+`: for errors `no_variable`, `fill`, `unknown`, `one_mark`, `several_marks`; for warnings `several_marks`, `against_order`, `up_unmarked`. `""` with no severity. See [Passes the marks do not describe](../output-schema.md#passes-the-marks-do-not-describe). |
 
+From 0.43, thirteen per-profile facts follow `pass_reason`, the same on every
+row of a profile, null where they cannot be measured: `temp_resolution`,
+`psal_resolution`, `n_pres`, `pres_density`, `pres_density_ratio`,
+`pres_irregularity`, `pres_source`, and the `branches` measures
+(`branches_temp_sep`, `branches_temp_ratio`, `branches_temp_switch`, the same
+for `psal`). They show how close a profile came to a mark; see the
+[output schema](../output-schema.md) for each.
+
 The two source columns stay, so the stored order of every record can be
 rebuilt from the cleaned data (sort by `filename`, `src_profile_no`,
 `src_observation_no`):
@@ -45,8 +53,8 @@ rebuilt from the cleaned data (sort by `filename`, `src_profile_no`,
 
 A record that `markpres` split into a downcast and an upcast keeps its own
 numbers in both profiles: the downcast holds levels 1 to k of the record and
-the upcast k+1 to n. `upcast_outcome`, `is_upcast`, `src_direction` and
-`src_pass` are removed. A file not marked by `markpres` has neither column.
+the upcast k+1 to n. `upcast_outcome`, `is_upcast`, `src_direction`,
+`src_pass` and `src_part` are removed. A file not marked by `markpres` has neither column.
 
 A profile is `up` when all its rows are upcast rows (`src_pass = up`), and
 `mixed` when any test finds it, whatever else it is. Mixed profiles are kept
@@ -70,8 +78,8 @@ the second (from 0.42; data converted before has `""` for both, read as fill).
 | `stored` | `markpres`, on each record's stored order | The pressures are cut at every turn where they go back by at least `max(0.5 × range, 5 dbar)`; a stretch between turns is a pass when it has at least 5 levels (`markpres`'s `--min-upcast-rise`, `--min-upcast-dbar`, `--min-upcast-levels`). Two or more passes mark the record, except a downcast followed by an upcast, which is a full cast that `markpres` separates. Also a cast kept whole (see below). |
 | `repeat` | here, on the sorted profile | A level whose pressure equals the previous level's and whose temperature differs from it by at least 0.01 °C. Marked when such levels are at least 10% of the levels with a temperature, and at least 5. Not run on `up` profiles (see below). |
 | `zigzag` | here, on the sorted profile | Two passes on different pressure levels, sorted together: each level sits off the pressure interpolation between its neighbours, by turns on either side. A run of such levels (offset at least 0.02, and at least twice the data's resolution, and not a ripple on a steep gradient) whose offsets alternate in sign, at least 10 levels long, and smooth within each pass (the median offset against the levels two away at most 0.5 of the median offset): marked. Run on temperature and on salinity apart. |
-| `branches` | here, on the sorted profile | Two passes in any interleave (one level of each by turns, or one of one pass for two or three of the other): the levels lie on an upper and a lower branch. Around each level, a straight line is fitted to the 7 levels against pressure; the level goes to the upper or lower branch by its side of the midpoint between the largest and smallest offset from that line. In a window of 40 levels (every 10 levels; the whole profile when shorter, from 15 levels): the branches at least 0.02 apart (and twice the data's resolution), each smooth on its own (the median offset of a branch level from the interpolation between its two branch neighbours at most 0.1 of the separation), and at least 45% of the steps changing branch: marked. Run on temperature and on salinity apart. Not run on `up` profiles. |
-| `dense` | here, over the whole file | Three or more passes binned together, on pressures close to each other: about twice as many levels as the platform's casts, on irregular steps. A profile with at least 40 distinct pressures, at least 1.5 times its platform's median density (distinct pressures per dbar), and steps whose irregularity (the median, over windows of 20 steps, of the steps' coefficient of variation) is at least 0.5: marked. The median is over the platform's `down` profiles in this file (after the other tests) with at least 20 distinct pressures over at least 5 dbar; a platform with fewer than 20 such profiles is not tested. Not run on `up` profiles. |
+| `branches` | here, on the sorted profile | Two passes in any interleave (one level of each by turns, or one of one pass for two or three of the other): the levels lie on an upper and a lower branch. Around each level, a straight line is fitted to the 7 levels against pressure; the level goes to the upper or lower branch by its side of the midpoint between the largest and smallest offset from that line. In a window of 40 levels (every 10 levels; the whole profile when shorter, from 15 levels): the branches at least 0.02 apart (and twice the data's resolution), each smooth on its own (the median offset of a branch level from the interpolation between its two branch neighbours at most 0.1 of the separation), and at least 45% of the steps changing branch: marked. Branches closer than 4 steps of the data's resolution are marked only when the pressure steps are irregular too (at least 0.4, measured as for `dense`; from 0.43). Run on temperature and on salinity apart. Not run on `up` profiles. |
+| `dense` | here, over the whole file | Three or more passes binned together, on pressures close to each other: about twice as many levels as the platform's casts, on irregular steps. A profile with at least 40 distinct pressures, at least 1.5 times its platform's median density (distinct pressures per dbar), and steps whose irregularity (the median, over windows of 20 steps, of the steps' coefficient of variation) is at least 0.5: marked. The median is over the platform's `down` profiles in this file (after the other tests) with at least 20 distinct pressures over at least 5 dbar; a platform with fewer than 20 such profiles is not tested. Not run on `up` profiles, nor on `SHIP` (a catch-all code, whose profiles come from many ships; `--dense-skip`). |
 
 The `zigzag` test cannot see passes closer than 0.02 apart, nor data at 0.1 °C
 resolution, and finds almost every merge whose passes differ by 0.05 or more,
@@ -144,11 +152,14 @@ profile can be marked in one file and not in a subset of it.
 | `--branches-min-levels` | `15` | `branches`: fewest levels for the test to run |
 | `--branches-min-sep` | `0.02` | `branches`: separation, for temperature and salinity alike |
 | `--branches-max-ratio` | `0.1` | `branches`: roughness over separation |
+| `--branches-close-steps` | `4` | `branches`: separation, in steps of the resolution, below which the branches are close |
+| `--branches-close-irregularity` | `0.4` | `branches`: irregularity of the pressure steps close branches need |
 | `--branches-min-switch` | `0.45` | `branches`: share of steps that change branch |
 | `--dense-min-ratio` | `1.5` | `dense`: density over the platform's median |
 | `--dense-min-irregularity` | `0.5` | `dense`: irregularity of the pressure steps |
 | `--dense-min-levels` | `40` | `dense`: distinct pressures |
 | `--dense-min-profiles` | `20` | `dense`: profiles in a platform's median |
+| `--dense-skip` | `SHIP` | `dense`: platform codes not tested, comma separated (`''` for none) |
 
 ## Upcasts: keep or drop
 

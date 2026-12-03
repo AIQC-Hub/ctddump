@@ -4,13 +4,15 @@
 # ctddump, for the Arctic, Baltic, and Mediterranean seas. Four steps run in
 # order, each reading the previous step's output:
 #
-#   markdup   Mark duplicate profiles (adds an is_dup column) + write a dups TSV.
+#   markdup   Mark duplicate profiles (is_dup, dup_group, dup_reason, dup_keep) + dups and pairs TSVs.
 #   report    Summarise the marked Parquet (with duplicate counts) as TSV.
-#   dedup     Remove duplicates, keeping the profile with the most observations.
+#   dedup     Remove duplicates, keeping the copy markdup chose (dup_keep).
 #   report    Summarise the de-duplicated Parquet as TSV.
 #
-# Duplicates are decided by profile_timestamp (date only), longitude, and
-# latitude (rounded to 3 decimals), ctddump's defaults. The stages chain
+# Duplicates are the same cast stored again: by profile_timestamp (date only),
+# longitude and latitude (rounded to 3 decimals), by record, and by values
+# (the same levels under another key or platform code), ctddump's defaults.
+# The stages chain
 # through sub-directories of $OUT/dedup:
 #   $OUT/clean/dropna -> dedup/markdup -> dedup/dedup
 # and reports land in $REPORT/dedup/{markdup,dedup}/.
@@ -242,7 +244,7 @@ confirm() {
 do_markdup() {  # <region> <stem>
   [[ -f "$SRC_DIR/$2.parquet" ]] || { log "skip markdup $2 (missing input)"; return 0; }
   mkdir -p "$MARK_DIR"; log "markdup $2"
-  measure "markdup $2" ctddump markdup "$SRC_DIR/$2.parquet" "$MARK_DIR/$2.parquet" "$MARK_DIR/$2.dups.tsv"
+  measure "markdup $2" ctddump markdup --pairs "$MARK_DIR/$2.pairs.tsv" "$SRC_DIR/$2.parquet" "$MARK_DIR/$2.parquet" "$MARK_DIR/$2.dups.tsv"
 }
 
 do_dedup() {  # <region> <stem>

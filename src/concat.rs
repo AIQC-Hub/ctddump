@@ -107,8 +107,9 @@ fn build_range_df(
 
     let Some(frame) = acc else { return Ok(None) };
     let split_up = frame.schema().contains(crate::upcast::COL_SRC_PASS);
+    let split_parts = frame.schema().contains(crate::upcast::COL_SRC_PART);
     let frame = if config.drop_na_pres { filter_valid_pres(frame.lazy()) } else { frame.lazy() };
-    let df = renumber(frame, config.sort_by_pres, split_up).collect()?;
+    let df = renumber(frame, config.sort_by_pres, split_up, split_parts).collect()?;
     if df.height() == 0 {
         return Ok(None);
     }
@@ -184,7 +185,13 @@ pub(crate) fn collect_parquet_files(src_dir: &Path, pattern: &str) -> Result<Vec
 /// With `split_up` (the input carries markpres's `src_pass`), whether a row is
 /// an upcast row (`src_pass = up`) is part of the key: the upcast markpres
 /// separated becomes a profile of its own, numbered right after its downcast.
-fn renumber(lf: LazyFrame, sort_by_pres: bool, split_up: bool) -> LazyFrame {
+///
+/// With `split_parts` (the input carries markpres's `src_part`, 0.43 on), the
+/// part is part of the key too: a record kept apart because it overlaps the
+/// others of its group becomes a profile of its own, numbered after every other
+/// profile of its platform, so the other profiles keep the numbers they would
+/// have without the split. The output is then re-sorted by `profile_no`.
+fn renumber(lf: LazyFrame, sort_by_pres: bool, split_up: bool, split_parts: bool) -> LazyFrame {
     let mut sort_keys: Vec<&str> =
         vec!["platform_code", "profile_timestamp", "longitude", "latitude"];
     let key_parts = vec![
@@ -201,6 +208,12 @@ fn renumber(lf: LazyFrame, sort_by_pres: bool, split_up: bool) -> LazyFrame {
     } else {
         lf
     };
+    let lf = if split_parts {
+        sort_keys.push("_part");
+        lf.with_column(col(crate::upcast::COL_SRC_PART).cast(DataType::Int64).fill_null(lit(0i64)).alias("_part"))
+    } else {
+        lf
+    };
     if sort_by_pres {
         sort_keys.push("pres");
     }
@@ -209,7 +222,7 @@ fn renumber(lf: LazyFrame, sort_by_pres: bool, split_up: bool) -> LazyFrame {
     // deterministic.
     let sort_opts = SortMultipleOptions::default().with_maintain_order(true);
 
-    let lf = lf.sort(sort_keys, sort_opts)
+    let lf = lf.sort(sort_keys, sort_opts.clone())
     .with_column(concat_str(key_parts, "|", false).alias("_profile_key"));
     // An upcast's key is its downcast's plus a suffix led by U+0001, which sorts
     // below every character of a key: the upcast ranks right after its
@@ -218,6 +231,29 @@ fn renumber(lf: LazyFrame, sort_by_pres: bool, split_up: bool) -> LazyFrame {
         lf.with_column(
             when(col("_is_up"))
                 .then(concat_str([col("_profile_key"), lit("\u{1}up")], "", false))
+                .otherwise(col("_profile_key"))
+                .alias("_profile_key"),
+        )
+    } else {
+        lf
+    };
+    // A record markpres kept apart (part 1, 2, ...) is led by U+10FFFF, which
+    // sorts above every key: it ranks after all of its platform's other
+    // profiles, so their numbers are those without the split.
+    let lf = if split_parts {
+        lf.with_column(
+            when(col("_part").gt(lit(0i64)))
+                .then(concat_str(
+                    [
+                        lit("\u{10FFFF}"),
+                        col("_profile_key"),
+                        lit("\u{1}"),
+                        // Ten digits, so part 10 sorts after part 9.
+                        (col("_part") + lit(1_000_000_000i64)).cast(DataType::String),
+                    ],
+                    "",
+                    false,
+                ))
                 .otherwise(col("_profile_key"))
                 .alias("_profile_key"),
         )
@@ -237,7 +273,11 @@ fn renumber(lf: LazyFrame, sort_by_pres: bool, split_up: bool) -> LazyFrame {
             .over(["platform_code"])
             .cast(DataType::UInt32)
             .alias("profile_no"),
-    )
+    );
+    // The parts' profiles sit beside their first part in the sort: put every
+    // profile in number order (stable, so each keeps its rows' order).
+    let lf = if split_parts { lf.sort(["platform_code", "profile_no"], sort_opts) } else { lf };
+    let lf = lf
     .with_column(
         // platform_code is always non-null, so cum_count gives 1-based sequential
         // row numbers within each (platform_code, profile_no) group.
@@ -248,7 +288,8 @@ fn renumber(lf: LazyFrame, sort_by_pres: bool, split_up: bool) -> LazyFrame {
             .alias("observation_no"),
     )
     .drop(["_profile_key"]);
-    if split_up { lf.drop(["_is_up"]) } else { lf }
+    let lf = if split_up { lf.drop(["_is_up"]) } else { lf };
+    if split_parts { lf.drop(["_part"]) } else { lf }
 }
 
 /// Per-platform index built by the cheap first pass over the inputs.
@@ -352,13 +393,32 @@ fn partition_platform_ranges(
 /// ≈ `threads × CTDDUMP_CHUNK_ROWS` peak rows and temporary disk. `config.threads =
 /// Some(1)` forces the sequential single-writer path.
 ///
-/// Returns the number of input files merged.
+/// Returns the number of input files merged. The output is stamped with the
+/// version, the settings and the inputs' history ([`crate::meta`]).
 pub fn run_concat_parquet(
     src_dir: &Path,
     output_file: &Path,
     config: &ConcatConfig,
 ) -> Result<usize, Box<dyn Error>> {
     let files = collect_parquet_files(src_dir, &config.pattern)?;
+    let n = concat_files(&files, src_dir, output_file, config)?;
+    if n > 0 {
+        let step = crate::meta::Step::new("concat")
+            .with("renumber", config.renumber)
+            .with("sort_by_pres", config.sort_by_pres)
+            .with("drop_na_pres", config.drop_na_pres)
+            .with("pattern", &config.pattern);
+        crate::meta::stamp(output_file, &step, &files)?;
+    }
+    Ok(n)
+}
+
+fn concat_files(
+    files: &[PathBuf],
+    src_dir: &Path,
+    output_file: &Path,
+    config: &ConcatConfig,
+) -> Result<usize, Box<dyn Error>> {
     let n = files.len();
 
     // No inputs is not an error: report it and write no output, so a workflow can
@@ -403,7 +463,8 @@ pub fn run_concat_parquet(
         .collect()?;
     let empty = if config.renumber {
         let split_up = empty.schema().contains(crate::upcast::COL_SRC_PASS);
-        renumber(empty.lazy(), config.sort_by_pres, split_up).collect()?
+        let split_parts = empty.schema().contains(crate::upcast::COL_SRC_PART);
+        renumber(empty.lazy(), config.sort_by_pres, split_up, split_parts).collect()?
     } else {
         empty
     };
@@ -414,7 +475,7 @@ pub fn run_concat_parquet(
         let out_file = std::fs::File::create(output_file)
             .map_err(|e| format!("Cannot create {}: {}", output_file.display(), e))?;
         let mut writer = ParquetWriter::new(out_file).set_parallel(false).batched(&schema)?;
-        for path in &files {
+        for path in files {
             let mut lf = LazyFrame::scan_parquet(path, ScanArgsParquet::default())?;
             if config.drop_na_pres {
                 lf = filter_valid_pres(lf);
@@ -428,7 +489,7 @@ pub fn run_concat_parquet(
         return Ok(n);
     }
 
-    let index = scan_platform_index(&files)?;
+    let index = scan_platform_index(files)?;
     let ranges = partition_platform_ranges(&index.counts, common::chunk_rows() as u64);
 
     // Parallel path: renumber ranges concurrently into temp files, then concatenate

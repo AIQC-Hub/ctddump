@@ -89,6 +89,13 @@ pub fn run(
         writer.write_batch(&empty)?;
     }
     writer.finish()?;
+    let step = crate::meta::Step::new("filter")
+        .with("mode", format!("{mode:?}").to_lowercase())
+        .with("min_lon", min_lon)
+        .with("max_lon", max_lon)
+        .with("min_lat", min_lat)
+        .with("max_lat", max_lat);
+    crate::meta::stamp(dest, &step, &[src])?;
 
     Ok(())
 }
