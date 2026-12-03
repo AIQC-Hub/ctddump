@@ -110,9 +110,9 @@ title_for() {  # <stem>
 notes_for() {  # <stem>
   # Product-specific note. The *_gl pattern must precede the general nrt_* one.
   case "$1" in
-    nrt_*_gl) echo "Global (GL) Near Real Time product restricted to this region's bounding box. It overlaps the regional product, so a profile can appear in both and duplicates are expected." ;;
-    nrt_*)    echo "Regional Near Real Time product. Each source file holds a single platform." ;;
-    cora_*)   echo "CORA delayed-mode reanalysis. Source files hold many platforms each, and the profiles are re-processed rather than near real time." ;;
+    nrt_*_gl) echo "The global Near Real Time product, cut to this region. It overlaps the regional product, so expect duplicates." ;;
+    nrt_*)    echo "The regional Near Real Time product. Each source file holds one platform." ;;
+    cora_*)   echo "The CORA reanalysis: re-processed, delayed-mode data. Each source file holds many platforms." ;;
   esac
 }
 

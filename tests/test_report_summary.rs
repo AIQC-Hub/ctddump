@@ -190,9 +190,9 @@ fn markdown_has_all_sections_and_correct_percentages() {
     );
 
     // Each labelled duplicate table carries its own short explanation.
-    assert!(md.contains("all carry the same platform code"), "within desc missing\n{md}");
-    assert!(md.contains("two or more different platform codes"), "across desc missing\n{md}");
-    assert!(md.contains("A group of 2 is a cast recorded twice"), "group-size desc missing\n{md}");
+    assert!(md.contains("Duplicates under one platform code"), "within desc missing\n{md}");
+    assert!(md.contains("Duplicates under different platform codes"), "across desc missing\n{md}");
+    assert!(md.contains("How many profiles each duplicate group holds"), "group-size desc missing\n{md}");
 
     // Group sizes: two groups of 2 (4 profiles, 57.1%), one group of 3 (42.9%).
     assert!(md.contains("**Duplicate group sizes**"), "no group-size table\n{md}");

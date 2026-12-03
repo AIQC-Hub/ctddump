@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.42.1] - 2026-12-03
+
+### Changed
+- The summary pages explain each section in a few short, plain sentences instead of long paragraphs. The Mark passes section names all five tests in one line each. The Direction marks section now says that `markpres` uses the marks to split a full cast whose pressures cannot tell the passes apart (it said they were never used). The site's front page, its README and the per-product notes from `summary_data.sh` are shorter too
+- The summary pages list each section's report files on one line, relative to `--report-dir` (or `--out-dir`), instead of one absolute path per line. The Mark passes section is cut further: three sentences for the section and one short line for each table
+
 ## [0.42.0] - 2026-12-02
 
 ### Added
@@ -475,7 +481,8 @@
 
 Initial import.
 
-[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.42.0...HEAD
+[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.42.1...HEAD
+[0.42.1]: https://github.com/AIQC-Hub/ctddump/compare/v0.42.0...v0.42.1
 [0.42.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.39.0...v0.40.0
