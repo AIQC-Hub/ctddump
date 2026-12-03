@@ -1,6 +1,6 @@
 [package]
 name = "ctddump"
-version = "0.42.1"
+version = "0.43.0"
 edition = "2021"
 license = "MIT"
 description = "Convert oceanographic CTD (Conductivity, Temperature, Depth) data from NetCDF to Parquet or YAML"
@@ -27,6 +27,9 @@ walkdir = "2"
 rayon = "1"
 glob = "0.3"
 rusqlite = { version = "0.32", features = ["bundled"] }
+# Rewrites the Parquet footer to add key-value metadata (Polars 0.43.1 cannot).
+parquet-format-safe = "0.2"
+serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"

@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-12-03
+
+Needs a rerun from the merge (`convert_data.sh merge`, then clean, dedup, compare and summary); the per-file Parquet of 0.42 can be reused.
+
+### Added
+- The same cast stored again in one file is no longer joined into one profile (asked for by nrtqc-diff). Records of one file with the same platform, time and position whose pressure ranges overlap (touching at one level is allowed) are kept apart by `markpres`, in a new column `src_part` (`0`, then `1`, `2`, ... for the copies). `concat convert` makes each copy a profile of its own, numbered after all of its platform's other profiles, so the numbers of every other profile stay those of 0.42. Records with both temperature and salinity take the parts first, so the profile's number stays with a complete record. A group stays joined when no part would hold every variable the group has (a temperature record and a salinity record of one cast); a copy with less (only the pressures, or only the temperature) is split off, and `dropna` may drop it. `markpres --upcast-report` writes `<prefix>.records.tsv`, one row per record of such a group with its part and pressure range, and `--no-split-records` restores the 0.42 join. `markpass` removes `src_part`
+- `markdup` finds duplicates in three ways, given in a new column `dup_reason`: `record` (the copies above), `key` (the same date and rounded position, as before) and `values` (the same data under a key of its own, often under another platform code: the same number of levels, at least 5, at most 24 h and 0.1° apart, and level by level in pressure order temperature and salinity within 0.005 and pressure within 0.1 dbar plus 1%). Linked profiles form one group. Options `--no-values`, `--values-max-hours`, `--values-max-deg`, `--values-min-levels`, `--values-tolerance`, `--values-pres-tolerance`, `--values-pres-share` (on `dedup` too)
+- `markdup` adds `dup_group` and `dup_keep` beside `is_dup`, and the duplicates TSV gains `filename`, `n_bad`, `dup_reason` and `dup_keep`. `--pairs TSV` writes every pair linked by `record` or `values`, with the levels matched and how many have different `temp_qc`, `psal_qc` or `pres_qc` flags, so copies whose QC disagrees can be found. `dedup_data.sh` writes it as `<stem>.pairs.tsv`
+- `markpass` writes per-profile facts after `pass_reason`, the same on every row of a profile: `temp_resolution`, `psal_resolution`, `n_pres`, `pres_density`, `pres_density_ratio`, `pres_irregularity`, `pres_source` (`PRES`, `DEPH` or `PRES+DEPH`) and the `branches` measures `branches_temp_sep`, `branches_temp_ratio`, `branches_temp_switch` and the same for `psal`. A fact that cannot be measured is null
+- Every Parquet file a step writes carries `ctddump_version`, `ctddump_step`, `ctddump_settings` (JSON) and `ctddump_history` (the earlier steps, oldest first) in its key-value metadata. Keys of other tools are kept when all inputs agree on them. Before 0.43 no step wrote any key-value metadata, so none was dropped
+- The summary page's Mark duplicates section gains a Duplicates by reason table
+
+### Changed
+- In each duplicate group the profile kept is the one with the most levels, then the fewest levels with a bad flag (`3` or `4` in `temp_qc`, `psal_qc` or `pres_qc`), then the first in the file; before, the first on a tie. `dedup` follows `markdup`'s `dup_keep` when the file has it, and keeps `dup_group`, `dup_reason` and `dup_keep`
+- `branches` (test 4) marks branches closer than 4 steps of the data's resolution only when the pressure steps are irregular too (at least 0.4, as `dense` measures it). In flat Baltic casts stored at 0.01, a salinity flipping by one or two counts on a regular grid looked like two passes (FYN6100014:490, FYN6100052:196). Merged passes step irregularly, so the close merges in the Arctic stay marked. Options `--branches-close-steps`, `--branches-close-irregularity`
+- `markpass --dense-skip CODES` (default `SHIP`): test 5 does not run on these platform codes. `SHIP` is a catch-all code, so its median density means little; it marked about 170 profiles each in Arctic NRT GL and Arctic CORA
+
 ## [0.42.1] - 2026-12-03
 
 ### Changed
@@ -481,7 +498,8 @@
 
 Initial import.
 
-[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.42.1...HEAD
+[Unreleased]: https://github.com/AIQC-Hub/ctddump/compare/v0.43.0...HEAD
+[0.43.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.42.1...v0.43.0
 [0.42.1]: https://github.com/AIQC-Hub/ctddump/compare/v0.42.0...v0.42.1
 [0.42.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/AIQC-Hub/ctddump/compare/v0.40.0...v0.41.0
