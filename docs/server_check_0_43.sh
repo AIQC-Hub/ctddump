@@ -15,6 +15,12 @@
 #
 #   bash server_check_0_43.sh [-t THREADS] [-s SCRIPTS] [-f FROM] [-r RECORDS] [-l LABELS] [-c CORA_BO] [--skip-run]  2>&1 | tee check_0_43.log
 #
+# To run the pipeline scripts yourself instead:
+#
+#   bash server_check_0_43.sh --snapshot-only      # before the run, on the 0.42 outputs
+#   (convert_data.sh, clean_data.sh, dedup_data.sh, compare_data.sh, summary_data.sh, ...)
+#   bash server_check_0_43.sh --skip-run -r RECORDS -l LABELS 2>&1 | tee check_0_43.log
+#
 # -t THREADS   threads per ctddump call in convert (convert_data.sh -t;
 #              default: 8). The products run in parallel on top of this.
 # -s SCRIPTS   the 0.43.1 pipeline scripts
@@ -25,6 +31,7 @@
 # -l LABELS    nrtqc-diff's handoff_ctddump_review_labels.tsv (optional)
 # -c CORA_BO   the Baltic CORA NetCDF (default:
 #              source/INSITU_GLO_PHY_TS_DISCRETE_MY_013_001/cmems_obs-ins_glo_phy-temp-sal_my_cora_irr_202511/baltic)
+# --snapshot-only  save the 0.42 profiles and reports (see below), then stop
 # --skip-run   print the tables from an existing run
 #
 # Before the run, the 0.42 profiles of output/dedup/markdup are saved to
@@ -50,6 +57,7 @@ while [[ $# -gt 0 ]]; do
     -l) LABELS="$2"; shift 2 ;;
     -c) CORA_BO="$2"; shift 2 ;;
     --skip-run) RUN=0; shift ;;
+    --snapshot-only) RUN=snapshot; shift ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -63,18 +71,17 @@ mkdir -p "$CHECK"
 ctddump --version
 python3 -c "import polars" || { echo "python3 has no polars." >&2; exit 1; }
 
-if [[ "$RUN" == 1 ]]; then
-  if ! ctddump report bad-values --help >/dev/null 2>&1; then
-    echo "ctddump on PATH ($(command -v ctddump)) has no report bad-values: install 0.43.1 first." >&2
-    exit 1
-  fi
-  for f in convert_data.sh clean_data.sh dedup_data.sh compare_data.sh summary_data.sh; do
-    [[ -x "$SCRIPTS/$f" ]] || { echo "Not found or not executable: $SCRIPTS/$f" >&2; exit 1; }
-  done
+# The 0.42 profiles and reports, before the run overwrites them. A markdup
+# output that already has 0.43 columns (dup_reason) is not saved as 0.42.
+snapshot() {
   # The 0.42 profiles, before the run overwrites them.
   for s in $STEMS; do
     f=output/dedup/markdup/$s.parquet
     [[ -f "$CHECK/prof42_$s.parquet" || ! -f "$f" ]] && continue
+    if python3 -c "import sys, polars as pl; sys.exit('dup_reason' not in pl.scan_parquet(sys.argv[1]).collect_schema().names())" "$f"; then
+      echo "not saving $f: it is already a 0.43 output"
+      continue
+    fi
     echo "saving the 0.42 profiles of $s"
     python3 - "$f" "$CHECK/prof42_$s.parquet" <<'EOF'
 import sys, polars as pl
@@ -86,6 +93,23 @@ EOF
   for d in report/clean/markpass report/dedup report/compare; do
     [[ -d "$d" && ! -d "${d}_0_42" ]] && cp -r "$d" "${d}_0_42"
   done
+}
+
+if [[ "$RUN" == snapshot ]]; then
+  snapshot
+  echo "Saved in $CHECK/ and report/*_0_42. Now run the pipeline, then this script with --skip-run."
+  exit 0
+fi
+
+if [[ "$RUN" == 1 ]]; then
+  if ! ctddump report bad-values --help >/dev/null 2>&1; then
+    echo "ctddump on PATH ($(command -v ctddump)) has no report bad-values: install 0.43.1 first." >&2
+    exit 1
+  fi
+  for f in convert_data.sh clean_data.sh dedup_data.sh compare_data.sh summary_data.sh; do
+    [[ -x "$SCRIPTS/$f" ]] || { echo "Not found or not executable: $SCRIPTS/$f" >&2; exit 1; }
+  done
+  snapshot
   echo "convert: $THREADS threads per ctddump call"
   "$SCRIPTS/convert_data.sh" -y -t "$THREADS" "$CONVERT"
   "$SCRIPTS/clean_data.sh" -y all
