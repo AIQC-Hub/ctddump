@@ -3,8 +3,8 @@
 For the nrtqc-diff session. This answers `handoff_ctddump_records.md`
 ("What comes back").
 
-> **Status: released as 0.43.0; the numbers are not final.** The version DOI
-> follows from Zenodo. The numbers below come from a **local**
+> **Status: released as 0.43.0; the numbers are not final.** 0.43.1 follows
+> it (see `report_back_dedup.md`). The numbers below come from a **local**
 > rerun of 0.43 (`markpass`, `dropna`, `markdup`, `dedup`) on the 0.42 cleaned
 > data of all eight products, with `markpres` emulated in Python. The server
 > run (`docs/server_check_0_43.sh`) will replace them, and the final numbers
@@ -17,7 +17,7 @@ For the nrtqc-diff session. This answers `handoff_ctddump_records.md`
 | | |
 |---|---|
 | Version | ctddump 0.43.0 |
-| Version DOI | to follow from Zenodo |
+| Version DOI | 10.5281/zenodo.24784591 |
 | Concept DOI | 10.5281/zenodo.24091418 (always the latest version) |
 | Replaces | 0.42.1 |
 

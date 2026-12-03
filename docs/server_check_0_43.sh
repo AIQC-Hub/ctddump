@@ -37,7 +37,8 @@
 # Before the run, the 0.42 profiles of output/dedup/markdup are saved to
 # check_0_43/prof42_<stem>.parquet, and report/clean/markpass, report/dedup and
 # report/compare are copied to *_0_42 (once each; existing copies are kept).
-# Needs python3 with polars.
+# Needs python3 with polars. The Baltic metadata step needs netCDF4, in
+# python3 or in the python named by NC_PY.
 
 set -euo pipefail
 
@@ -175,10 +176,11 @@ python3 "$HERE/server_check_0_43.py" "${args[@]}"
 # each profile carries in the source NetCDF.
 echo
 echo "== Baltic CORA values pairs across codes: the source metadata of both profiles"
-if command -v ncdump >/dev/null && [[ -f output/dedup/markdup/cora_bo.pairs.tsv && -d "$CORA_BO" ]]; then
-  python3 "$HERE/server_check_0_43_baltic.py" output/dedup/markdup/cora_bo.pairs.tsv "$CORA_BO" "$CHECK/baltic_meta.tsv"
+NC_PY=${NC_PY:-python3}
+if "$NC_PY" -c "import netCDF4" 2>/dev/null && [[ -f output/dedup/markdup/cora_bo.pairs.tsv && -d "$CORA_BO" ]]; then
+  "$NC_PY" "$HERE/server_check_0_43_baltic.py" output/dedup/markdup/cora_bo.pairs.tsv "$CORA_BO" "$CHECK/baltic_meta.tsv"
 else
-  echo "skipped: needs ncdump, output/dedup/markdup/cora_bo.pairs.tsv and $CORA_BO"
+  echo "skipped: needs $NC_PY with netCDF4 (set NC_PY), output/dedup/markdup/cora_bo.pairs.tsv and $CORA_BO"
 fi
 
 # Request 5: Sea-Bird's bad value (-9.99e-29) stored as data.

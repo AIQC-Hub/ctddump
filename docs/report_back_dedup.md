@@ -3,11 +3,20 @@
 For the nrtqc-diff session. This answers `handoff_ctddump_dedup.md`
 ("What comes back"). It sits beside `report_back_records.md` (0.43.0).
 
-> **Status: 0.43.1 is ready but not released.** The release and Zenodo wait
-> for the user's go-ahead. The numbers below come from a **local** run of
-> `markpass`, `dropna`, `markdup` and `dedup` on the same inputs as the 0.43.0
-> local numbers, so the two can be compared. The server run
-> (`docs/server_check_0_43.sh`) will give the final numbers.
+> **Status: released as 0.43.1; the numbers are final.** They come from the
+> server run of 2026-12-03: the whole chain from the NetCDF with 0.43.1
+> (`docs/server_check_0_43.sh`, log `check_0_43.log`). For requests 1 to 3
+> the server gives the same numbers as the earlier local run. One item is
+> still open: the Baltic metadata check (request 3).
+
+## Pin to this release
+
+| | |
+|---|---|
+| Version | ctddump 0.43.1 |
+| Version DOI | 10.5281/zenodo.24790227 |
+| Concept DOI | 10.5281/zenodo.24091418 (always the latest version) |
+| Replaces | 0.43.0 (10.5281/zenodo.24784591) |
 
 ## What changed, and where the rerun starts
 
@@ -35,8 +44,8 @@ because `convert` changed. Without request 5 it could have started from
 
 ## Request 1: dropped and kept, per product
 
-Profiles in the `markdup` output. "Removed by 0.43.0" is 0.43.0's local
-number (`dup_keep` false). "Dropped" is what 0.43.1 drops. "Linked, kept" is
+Profiles in the `markdup` output (server run). "Removed by 0.43.0" is
+0.43.0's local number (`dup_keep` false). "Dropped" is what 0.43.1 drops. "Linked, kept" is
 what is still linked after `dedup` (`is_dup` true).
 
 | Product | Profiles | In groups | Removed by 0.43.0 | Dropped by 0.43.1 | Linked, kept | After 0.43.0 | After 0.43.1 |
@@ -107,7 +116,14 @@ OCL0179's coarse and fine records stay profiles of their own, linked by `record`
 ### Downstream in ctddump
 
 - `compare` counts each group once: it skips profiles with `dup_keep` false.
-  `--all-linked` counts them all.
+  `--all-linked` counts them all. `compare_data.sh` does not pass it.
+- In Baltic this lowers the match between NRT and CORA. NRT BO profiles
+  matched in Baltic CORA went from 49,661 (57.6%) in 0.42 to 41,048 (48.2%).
+  The reason: in a Baltic CORA `values` group the profile that stands for it
+  is mostly the EXEC004x code (8,669), and 9,619 station-code profiles (FYN,
+  VEJ, ...) are linked with `dup_keep` false. NRT BO uses the station codes,
+  so their matches are skipped. The other comparisons changed by less than
+  0.2 points.
 - The summary page's "Duplicates by reason" table has a "Removed" column.
 - Nothing else reads the duplicate columns. nrtqc-diff can leave out linked
   copies with `dup_keep` false.
@@ -143,10 +159,11 @@ smaller of the two):
 copy is an older release (updated 2023-09). In 194 of 200 sampled pairs it
 holds only one of the two codes, mostly the EXEC004x code. So the station
 codes (FYN, VEJ, STO, ROS, VSJ, KBH, SYKE ...) came in as second copies in the
-newer release (202511) that the server converts. The server check compares
-every N_PROF variable of both profiles in each pair across codes
-(`server_check_0_43_baltic.py`) and prints which fields agree. Its result will
-be added here.
+newer release (202511) that the server converts. The server check that
+compares every N_PROF variable of both profiles
+(`server_check_0_43_baltic.py`) was skipped in this run, as it needed
+`ncdump`. It now reads the NetCDF with Python's netCDF4 and runs on its own,
+with no ctddump step. This answer is still open until it runs.
 
 ## Question 4: FMCY's depth-only years
 
@@ -160,8 +177,13 @@ be added here.
   of the Mediterranean box (5.61 °W to 35.567 °E). FMCY inside the box starts
   in 2014.
 
-The server check traces FMCY by year through every step of Mediterranean NRT
-GL and CORA (table T10), to confirm this on the Mediterranean copy.
+The server run confirms it (FMCY by year, every step):
+
+- Mediterranean NRT GL holds FMCY from 2006 to 2013 (269, 4,124, 2,529, 70,
+  479, 1 and 4 profiles). Every one has a pressure, from `convert` through
+  `dropqc`.
+- All of them go at `filter`, the region filter. From 2014 on, FMCY passes it.
+- Mediterranean CORA holds FMCY only from 2014.
 
 ## Request 5: Sea-Bird's bad value
 
@@ -178,28 +200,57 @@ The report is `report/convert/<stem>.bad_values.tsv`, from the new command
 `ctddump report bad-values`. One row per platform, variable and input flag:
 `platform_code`, `variable`, `flag`, `set_missing`, `levels`, `profiles`.
 
-Local check on the four Arctic files that hold it. The levels and profiles
-match your table:
+Server run, levels set missing per product (temperature; salinity where it
+differs):
 
-| Platform | Variable | Input flag | Levels | Profiles |
-|---|---|---|---:|---:|
-| RUB3 | temp | 1 | 93 | 20 |
-| RUB3 | psal | 4 | 93 | 20 |
-| 58UO | temp, psal | 0 | 6 | 4 |
-| 90AQ | temp | 1 | 6 | 4 |
-| 90AQ | psal | 4 | 6 | 4 |
-| CGDT | temp, psal | 4 | 15 | 11 |
+| Product | Levels | Profiles |
+|---|---:|---:|
+| Arctic NRT AR | 108 | 31 (psal 30) |
+| Arctic NRT GL | 7,060 | 41 (psal 40) |
+| Arctic CORA | 120 | 40 (psal 39) |
+| Mediterranean NRT GL | 25,000 | 228 |
+| Mediterranean CORA | 24,839 (psal 24,838) | 203 (psal 202) |
 
-- On RUB3 and 90AQ only temperature is flagged good; salinity is flagged 4.
-  58UO has flag 0 (no QC).
-- Pressure and depth: `convert` checks them too and names them in
-  `bad_value`, without changing them. In these files they never hold it. The
-  server run checks all products.
+Baltic NRT BO, Baltic CORA and Mediterranean NRT MO hold none. A profile is
+counted once per input flag, so a profile with two flags counts twice.
+
+Per platform:
+
+| Products | Platform | Levels | Profiles | Input flag (temp / psal) |
+|---|---|---:|---:|---|
+| Med NRT GL; Med CORA (as 6800418) | DYFAMED | 17,738 | 1 | 3 / 3 |
+| Med NRT GL, Arctic NRT GL; Med CORA | FNCM | 6,910 | 11 | 4 / 4 |
+| Med NRT GL and CORA | EHUU | 160 | 160 | 4 / 4 |
+| Med NRT GL, Arctic NRT GL | FVNM | 117 | 4 | 4 / 4 |
+| Arctic NRT AR and CORA | RUB3 | 93 | 20 | **1** / 4 |
+| Med NRT GL and CORA | FKJB | 29 | 29 | 4 / 4 |
+| Med NRT GL | FHQB | 24 | 5 | 4 / 4 |
+| Arctic NRT GL and CORA | CGDT | 15 | 11 | 4 / 4 |
+| Med NRT GL, Arctic NRT GL | FNIN | 9 | 6 | 4 / 4 |
+| Arctic NRT AR and CORA | 90AQ | 6 | 4 | **1** / 4 |
+| Arctic NRT AR and CORA | 58UO | 6 | 4 | **1** (4 levels), 4 (2 levels) / 4 |
+| Med NRT GL, Arctic NRT GL | DBBT | 5 (psal 6) | 5 | 4 / 4 |
+| Arctic NRT AR | 58GS | 2 | 1 | **1** / 4 |
+| Med NRT GL | FNUR | 2 (psal 2) | 1 | 4 / one 3, one 4 |
+| Med NRT GL, Arctic NRT GL; Med CORA | FNFP | 1 to 2 | 1 to 2 | 4 / 4 |
+| Arctic NRT AR | 58GD | 1 | 1 | 4 / 4 |
+| Med NRT GL, Arctic NRT GL | DBBH, FMCY | 1 | 1 | 4 / 4 |
+| Med NRT GL; Med CORA | FGA3812 | 1 | 1 | 4 / 4 |
+| Med NRT GL | FZVN | 1 | 1 | 4 / 4 |
+
+- The report is taken at `convert`, before the region filter. So the GL
+  products list platforms outside their region (FNCM, FVNM in Arctic NRT
+  GL), and the numbers are larger than in your table, which came from the
+  0.42 output after `filter` and `dedup` (FNCM 5,183 levels in 9 profiles,
+  EHUU 156).
+- New against your table: 58GD, 58GS, FVNM, FHQB, FNIN, DBBT, FNUR, FNFP,
+  DBBH, FMCY, FGA3812, FZVN.
+- Flagged good (1) is only temperature, on RUB3, 90AQ, 58UO and 58GS.
+  Salinity there is flagged 4.
+- **Pressure and depth never hold it**, in any product: the report has no
+  `pres` or `deph` rows.
 - ctddump checks only the four variables it converts (temperature, salinity,
   pressure, depth). Other variables of the source files are outside its scope.
-
-The Mediterranean platforms (DYFAMED, FNCM, EHUU, FKJB) are not in the local
-copy. The server run gives them per product.
 
 ## What ctddump does not do
 
@@ -225,7 +276,21 @@ inside a profile, and let users decide. ctddump never dropped such levels
   `""` otherwise.
 - `obs_dup_of`: the `observation_no` of the first level with that pressure.
 
-`dedup` keeps them all. The server check counts them per product (table T11).
+`dedup` keeps them all. Server run, after `dedup`:
+
+| Product | Levels | `copy` | `pres` | Profiles | Platforms |
+|---|---:|---:|---:|---:|---:|
+| Arctic NRT AR | 79,134,005 | 0 | 0 | 0 | 0 |
+| Arctic NRT GL | 49,575,677 | 2,234 | 28,538 | 999 | 25 |
+| Arctic CORA | 117,087,034 | 7,317 | 34,564 | 1,368 | 34 |
+| Baltic NRT BO | 7,735,074 | 586 | 6,635 | 2,699 | 158 |
+| Baltic CORA | 15,133,929 | 4,557 | 23,591 | 2,662 | 120 |
+| Mediterranean NRT MO | 303,868 | 0 | 2 | 2 | 1 |
+| Mediterranean NRT GL | 29,827,202 | 28,799 | 739,991 | 10,127 | 33 |
+| Mediterranean CORA | 29,302,647 | 28,413 | 738,376 | 9,500 | 31 |
+
+In the Mediterranean most are FMCY (about 429,000 levels in 1,913
+profiles), FGTO (about 174,000) and FNCM.
 
 ## The example profiles
 
